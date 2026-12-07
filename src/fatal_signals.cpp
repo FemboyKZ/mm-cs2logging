@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <csignal>
+#include <cstddef>
 #include <cstring>
 #include <dlfcn.h>
 #include <sys/syscall.h>
@@ -32,7 +33,15 @@ namespace
 	using Tier0Callback = bool (*)(int sig, siginfo_t *info, void *ucontext, void *entry);
 	using RegisterFn = void (*)(int sig, Tier0Callback callback, bool remove);
 
+	// glibc's, GLIBC_PRIVATE: the message of its last fatal error (double free, failed assert, stack smashing).
+	struct AbortMsg
+	{
+		unsigned int size;
+		char msg[1];
+	};
+
 	ConsoleLog *g_log = nullptr;
+	AbortMsg **g_abortMsg = nullptr;
 	RegisterFn g_register = nullptr;
 	bool g_viaTier0[NSIG];
 	bool g_own[NSIG];
@@ -80,6 +89,14 @@ namespace
 			text.Add(" \"");
 			stack_trace::ProcessName(static_cast<int>(tid), text);
 			text.Add(tid == getpid() ? "\" (main thread) ----\n" : "\" ----\n");
+			// From another process, a message here is left from an earlier, caught abort.
+			const AbortMsg *abortMsg = g_abortMsg ? *g_abortMsg : nullptr;
+			if (sig == SIGABRT && info->si_pid == getpid() && abortMsg && abortMsg->size > sizeof(AbortMsg)
+				&& std::memchr(abortMsg->msg, 0, abortMsg->size - offsetof(AbortMsg, msg)))
+			{
+				text.Add("  glibc: ");
+				text.Add(abortMsg->msg);
+			}
 			stack_trace::Describe(ucontext, text);
 			text.Add("---- end of ");
 			text.Add(w->name);
@@ -160,6 +177,7 @@ namespace fatal_signals
 	{
 		g_log = &log;
 		g_register = reinterpret_cast<RegisterFn>(dlsym(RTLD_DEFAULT, "Plat_RegisterSignalHandler"));
+		g_abortMsg = reinterpret_cast<AbortMsg **>(dlsym(RTLD_DEFAULT, "__abort_msg"));
 
 		// A stack overflow on the main thread needs another stack for any handler to run.
 		stack_t current;

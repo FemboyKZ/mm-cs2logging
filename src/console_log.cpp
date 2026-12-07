@@ -7,6 +7,7 @@
 #include <tier0/utlstring.h>
 #include <tier0/utlvector.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -29,6 +30,8 @@ namespace
 	constexpr double kSeenSeconds = 60.0;
 	constexpr size_t kSeenMax = 50000;
 	constexpr double kPartialSeconds = 2.0;
+	// A file ends at this share of the size cap, so a day of spam is in parts the cap can delete.
+	constexpr uint64_t kFileParts = 8;
 
 	double Now()
 	{
@@ -84,16 +87,17 @@ namespace
 	}
 } // namespace
 
-void ConsoleLog::Start(const fs::path &dir, int retentionDays, bool captureStdout)
+void ConsoleLog::Start(const fs::path &dir, int retentionDays, uint64_t maxBytes, bool captureStdout)
 {
 	m_dir = dir;
 	m_retentionDays = retentionDays;
+	m_maxBytes = maxBytes;
 	m_capturing = captureStdout;
 	m_collectTier0Lines = captureStdout;
 
-	PurgeOldFiles();
 	// A failure is reported, and the file retried, by the writer's first batch.
 	OpenFile();
+	PurgeOldFiles();
 
 	// Before reading the history, so a line logged in between shows twice rather than never.
 	LoggingSystem_RegisterLoggingListener(this);
@@ -275,12 +279,11 @@ void ConsoleLog::WriterLoop()
 
 		if (!batch.empty())
 		{
-			if (m_file && DayKey(LocalTime(std::time(nullptr))) != m_fileDay)
+			if (m_file && (DayKey(LocalTime(std::time(nullptr))) != m_fileDay || (m_maxBytes && m_fileBytes >= m_maxBytes / kFileParts)))
 			{
 				m_fd.store(-1);
 				std::fclose(m_file);
 				m_file = nullptr;
-				PurgeOldFiles();
 			}
 			// Also the retry after a file that could not be created.
 			int error = 0;
@@ -295,7 +298,8 @@ void ConsoleLog::WriterLoop()
 						std::lock_guard<std::mutex> lock(m_mutex);
 						header = HeaderLine(m_fileHeader);
 					}
-					std::fwrite(header.data(), 1, header.size(), m_file);
+					m_fileBytes += std::fwrite(header.data(), 1, header.size(), m_file);
+					PurgeOldFiles();
 				}
 			}
 			// One tier0 message is never split across batches, so the startup command line is redacted whole.
@@ -303,8 +307,10 @@ void ConsoleLog::WriterLoop()
 			bool written = false;
 			if (m_file)
 			{
-				written = std::fwrite(batch.data(), 1, batch.size(), m_file) == batch.size();
+				const size_t count = std::fwrite(batch.data(), 1, batch.size(), m_file);
 				error = errno;
+				m_fileBytes += count;
+				written = count == batch.size();
 			}
 			NoteWrite(written, batch.size(), error);
 			batch.clear();
@@ -420,8 +426,12 @@ void ConsoleLog::OpenFile()
 	std::strftime(name, sizeof(name), "console_%Y-%m-%d_%H-%M-%S.log", &tm);
 	std::error_code ec;
 	fs::create_directories(m_dir, ec);
-	m_file = std::fopen((m_dir / name).string().c_str(), "ab");
+	m_filePath = m_dir / name;
+	m_file = std::fopen(m_filePath.string().c_str(), "ab");
 	m_fileDay = DayKey(tm);
+	// A restart in the same second appends.
+	const uintmax_t size = m_file ? fs::file_size(m_filePath, ec) : 0;
+	m_fileBytes = m_file && !ec ? size : 0;
 	m_fd.store(m_file ? fileno(m_file) : -1);
 	// Each batch is one write; a buffer would keep a failed write's data and save it once writing works again.
 	if (m_file)
@@ -453,24 +463,52 @@ void ConsoleLog::NoteWrite(bool written, size_t bytes, int error)
 
 void ConsoleLog::PurgeOldFiles()
 {
-	if (m_retentionDays <= 0)
-	{
-		return;
-	}
-
 	const auto cutoff = fs::file_time_type::clock::now() - std::chrono::hours(24 * m_retentionDays);
+	std::vector<std::pair<fs::path, uintmax_t>> kept;
 	std::error_code ec;
 	for (const auto &entry : fs::directory_iterator(m_dir, ec))
 	{
 		const std::string name = entry.path().filename().string();
-		if (name.rfind("console_", 0) != 0 || entry.path().extension() != ".log")
+		if (name.rfind("console_", 0) != 0 || entry.path().extension() != ".log" || entry.path() == m_filePath)
 		{
 			continue;
 		}
 		std::error_code ec2;
-		if (entry.is_regular_file(ec2) && entry.last_write_time(ec2) < cutoff && !ec2)
+		if (!entry.is_regular_file(ec2))
+		{
+			continue;
+		}
+		if (m_retentionDays > 0 && entry.last_write_time(ec2) < cutoff && !ec2)
 		{
 			fs::remove(entry.path(), ec2);
+			continue;
+		}
+		const uintmax_t size = entry.file_size(ec2);
+		kept.emplace_back(entry.path(), ec2 ? 0 : size);
+	}
+	if (!m_maxBytes)
+	{
+		return;
+	}
+
+	// The names hold the date and time, so name order is age order.
+	std::sort(kept.begin(), kept.end());
+	uintmax_t total = 0;
+	for (const auto &file : kept)
+	{
+		total += file.second;
+	}
+	// The open file may still grow to its share of the cap.
+	for (const auto &file : kept)
+	{
+		if (total <= m_maxBytes - m_maxBytes / kFileParts)
+		{
+			break;
+		}
+		std::error_code ec2;
+		if (fs::remove(file.first, ec2))
+		{
+			total -= file.second;
 		}
 	}
 }

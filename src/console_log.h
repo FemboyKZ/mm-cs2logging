@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <deque>
 #include <filesystem>
@@ -17,7 +18,7 @@
 class ConsoleLog final : public ILoggingListener
 {
 public:
-	void Start(const std::filesystem::path &dir, int retentionDays, bool captureStdout);
+	void Start(const std::filesystem::path &dir, int retentionDays, uint64_t maxBytes, bool captureStdout);
 	void Stop();
 	void SetFileHeader(const std::string &line);
 #ifdef __linux__
@@ -52,6 +53,7 @@ private:
 
 	std::filesystem::path m_dir;
 	int m_retentionDays = 0;
+	uint64_t m_maxBytes = 0;
 	bool m_capturing = false;
 
 	// Log() runs inside tier0's logging lock on any thread, so it only appends.
@@ -71,6 +73,8 @@ private:
 	// Writer thread only.
 	std::thread m_writer;
 	FILE *m_file = nullptr;
+	std::filesystem::path m_filePath;
+	uint64_t m_fileBytes = 0;
 	int m_fileDay = -1;
 	bool m_writeFailing = false;
 	size_t m_lostBytes = 0;

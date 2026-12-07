@@ -30,6 +30,7 @@ namespace
 	struct Config
 	{
 		int retentionDays = 14;
+		int maxSizeMb = 1024;
 		bool captureStdout = true;
 		int hangSeconds = 30;
 		CommandLog::Commands logCommands = CommandLog::Commands::Server;
@@ -96,6 +97,11 @@ namespace
 			ParseCount(key, value, 36500, config->retentionDays);
 			return;
 		}
+		if (key == "max_size_mb")
+		{
+			ParseCount(key, value, 1048576, config->maxSizeMb);
+			return;
+		}
 		if (key == "hang_seconds")
 		{
 			ParseCount(key, value, 3600, config->hangSeconds);
@@ -127,7 +133,8 @@ bool CS2LoggingPlugin::Load(PluginId id, ISmmAPI *ismm, char *error, size_t maxl
 #endif
 	// First, so the first file starts with the Steam state.
 	g_SteamState.Start([](const std::string &summary) { g_ConsoleLog.SetFileHeader(summary); });
-	g_ConsoleLog.Start(base / "addons" / "cs2logging" / "logs", config.retentionDays, config.captureStdout);
+	g_ConsoleLog.Start(base / "addons" / "cs2logging" / "logs", config.retentionDays, static_cast<uint64_t>(config.maxSizeMb) << 20,
+					   config.captureStdout);
 	fatal_signals::Start(g_ConsoleLog);
 	if (config.hangSeconds > 0)
 	{
@@ -141,14 +148,13 @@ bool CS2LoggingPlugin::Load(PluginId id, ISmmAPI *ismm, char *error, size_t maxl
 	}
 	g_CommandLog.Start(cvar, engine, config.logCommands, config.logCvars);
 
-	if (config.retentionDays > 0)
+	std::string kept = config.retentionDays > 0 ? "files are kept " + std::to_string(config.retentionDays) + " days" : "";
+	if (config.maxSizeMb > 0)
 	{
-		MMU_LOG_INFO("Saving the console to addons/cs2logging/logs, files are kept %d days (v%s).\n", config.retentionDays, PLUGIN_FULL_VERSION);
+		kept += (kept.empty() ? "files are kept" : ",") + std::string(" up to ") + std::to_string(config.maxSizeMb) + " MB in all";
 	}
-	else
-	{
-		MMU_LOG_INFO("Saving the console to addons/cs2logging/logs, files are never deleted (v%s).\n", PLUGIN_FULL_VERSION);
-	}
+	MMU_LOG_INFO("Saving the console to addons/cs2logging/logs, %s (v%s).\n", kept.empty() ? "files are never deleted" : kept.c_str(),
+				 PLUGIN_FULL_VERSION);
 	return true;
 }
 

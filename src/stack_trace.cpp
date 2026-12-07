@@ -292,18 +292,50 @@ namespace stack_trace
 		const uintptr_t end = spMapped ? g_spMapping.end : g_fpMapping.end;
 		auto readable = [&](uintptr_t a) { return a >= low && a + 16 <= end && (a & 7) == 0; };
 
+		// A saved frame pointer (0 ends the chain) and a return address.
+		auto looksLikeRecord = [&](uintptr_t a)
+		{
+			if (!readable(a))
+			{
+				return false;
+			}
+			const auto *record = reinterpret_cast<const uintptr_t *>(a);
+			const Module *m = FindModule(record[1]);
+			return m && AfterCall(record[1], *m) && (record[0] == 0 || record[0] > a);
+		};
+		// On the stack, a zeroed register saved next to a return address would pass as a chain's end.
+		auto isRecord = [&](uintptr_t a, bool mayEnd)
+		{
+			if (!looksLikeRecord(a))
+			{
+				return false;
+			}
+			const uintptr_t next = *reinterpret_cast<const uintptr_t *>(a);
+			return next == 0 ? mayEnd : looksLikeRecord(next);
+		};
+
 		int n = 0;
 		Frame(n++, pc, false, out);
 
 		// Code without frame pointers (libc) leaves its callers' return addresses below the first frame record.
 		uintptr_t scanEnd = sp;
-		if (spMapped && readable(fp))
+		if (spMapped)
 		{
-			scanEnd = fp;
-		}
-		else if (spMapped)
-		{
-			scanEnd = end - sp > kMaxScan ? sp + kMaxScan : end;
+			const uintptr_t limit = end - sp > kMaxScan ? sp + kMaxScan : end;
+			// libc uses the frame pointer register as a scratch register.
+			if (!isRecord(fp, true))
+			{
+				fp = 0;
+				for (uintptr_t a = sp; a + 16 <= limit; a += 8)
+				{
+					if (isRecord(a, false))
+					{
+						fp = a;
+						break;
+					}
+				}
+			}
+			scanEnd = fp ? fp : limit;
 		}
 		for (uintptr_t a = sp; (a & 7) == 0 && a + 8 <= scanEnd && n < kMaxFrames; a += 8)
 		{
