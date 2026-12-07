@@ -1,4 +1,6 @@
 # vim: set sts=2 ts=8 sw=2 tw=99 et ft=python:
+import os
+
 for sdk_target in MMSPlugin.sdk_targets:
     sdk = sdk_target.sdk
     cxx = sdk_target.cxx
@@ -15,7 +17,19 @@ for sdk_target in MMSPlugin.sdk_targets:
         "src/stack_trace.cpp",
         "src/fatal_signals.cpp",
         "src/hang_watch.cpp",
+        "src/command_log.cpp",
+        "src/secrets.cpp",
         "mm-utils/utils/log.cpp",
+    ]
+
+    # ivengineserver2.h -> network_connection.pb.h.
+    binary.custom = [
+        builder.tools.Protoc(
+            protoc=sdk_target.protoc,
+            sources=[
+                os.path.join(sdk["path"], "common", "network_connection.proto"),
+            ],
+        )
     ]
 
     nodes = builder.Add(binary)

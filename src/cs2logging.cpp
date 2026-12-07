@@ -1,11 +1,15 @@
 #include "cs2logging.h"
 
+#include "command_log.h"
 #include "console_log.h"
 #include "fatal_signals.h"
 #include "hang_watch.h"
 #include "steam_state.h"
 #include "utils/kv_parser.h"
 #include "utils/log.h"
+
+#include <engine2/ivengineserver2.h>
+#include <interfaces/interfaces.h>
 
 #include <cstdlib>
 #include <filesystem>
@@ -21,13 +25,26 @@ namespace
 	ConsoleLog g_ConsoleLog;
 	SteamState g_SteamState;
 	HangWatch g_HangWatch;
+	CommandLog g_CommandLog;
 
 	struct Config
 	{
 		int retentionDays = 14;
 		bool captureStdout = true;
 		int hangSeconds = 30;
+		CommandLog::Commands logCommands = CommandLog::Commands::Server;
+		bool logCvars = true;
 	};
+
+	void ParseSwitch(const std::string &key, const std::string &value, bool &out)
+	{
+		if (value != "0" && value != "1")
+		{
+			MMU_LOG_WARN("core.cfg: %s \"%s\" is not 0 or 1, keeping %d.\n", key.c_str(), value.c_str(), out ? 1 : 0);
+			return;
+		}
+		out = value == "1";
+	}
 
 	void ParseCount(const std::string &key, const std::string &value, long max, int &out)
 	{
@@ -46,12 +63,32 @@ namespace
 		auto *config = static_cast<Config *>(userdata);
 		if (key == "capture_stdout")
 		{
-			if (value != "0" && value != "1")
+			ParseSwitch(key, value, config->captureStdout);
+			return;
+		}
+		if (key == "log_cvars")
+		{
+			ParseSwitch(key, value, config->logCvars);
+			return;
+		}
+		if (key == "log_commands")
+		{
+			if (value == "off")
 			{
-				MMU_LOG_WARN("core.cfg: capture_stdout \"%s\" is not 0 or 1, keeping %d.\n", value.c_str(), config->captureStdout ? 1 : 0);
-				return;
+				config->logCommands = CommandLog::Commands::Off;
 			}
-			config->captureStdout = value == "1";
+			else if (value == "server")
+			{
+				config->logCommands = CommandLog::Commands::Server;
+			}
+			else if (value == "all")
+			{
+				config->logCommands = CommandLog::Commands::All;
+			}
+			else
+			{
+				MMU_LOG_WARN("core.cfg: log_commands \"%s\" is not off, server or all, keeping the previous value.\n", value.c_str());
+			}
 			return;
 		}
 		if (key == "retention_days")
@@ -96,6 +133,13 @@ bool CS2LoggingPlugin::Load(PluginId id, ISmmAPI *ismm, char *error, size_t maxl
 	{
 		g_HangWatch.Start(config.hangSeconds);
 	}
+	auto *cvar = static_cast<ICvar *>(ismm->VInterfaceMatch(ismm->GetEngineFactory(), CVAR_INTERFACE_VERSION, 0));
+	auto *engine = static_cast<IVEngineServer2 *>(ismm->VInterfaceMatch(ismm->GetEngineFactory(), INTERFACEVERSION_VENGINESERVER, 0));
+	if (!cvar && (config.logCommands != CommandLog::Commands::Off || config.logCvars))
+	{
+		MMU_LOG_WARN("%s not found, commands and cvar changes are not logged.\n", CVAR_INTERFACE_VERSION);
+	}
+	g_CommandLog.Start(cvar, engine, config.logCommands, config.logCvars);
 
 	if (config.retentionDays > 0)
 	{
@@ -111,6 +155,7 @@ bool CS2LoggingPlugin::Load(PluginId id, ISmmAPI *ismm, char *error, size_t maxl
 bool CS2LoggingPlugin::Unload(char *error, size_t maxlen)
 {
 	MMU_LOG_INFO("Plugin unloaded.\n");
+	g_CommandLog.Stop();
 	g_HangWatch.Stop();
 	fatal_signals::Stop();
 	g_SteamState.Stop();

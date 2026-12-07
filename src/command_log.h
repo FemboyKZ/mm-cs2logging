@@ -1,0 +1,36 @@
+#ifndef _INCLUDE_CS2LOGGING_COMMAND_LOG_H_
+#define _INCLUDE_CS2LOGGING_COMMAND_LOG_H_
+
+#include <khook.hpp>
+#include <tier0/icvar.h>
+
+class IVEngineServer2;
+
+// Logs console commands and cvar changes. Server console, rcon, cfg files and plugins all look the same here.
+class CommandLog
+{
+public:
+	enum class Commands
+	{
+		Off,
+		Server,
+		All,
+	};
+
+	void Start(ICvar *cvar, IVEngineServer2 *engine, Commands commands, bool cvars);
+	void Stop();
+
+	KHook::Return<void> OnDispatch(ICvar *cvar, ConCommandRef command, const CCommandContext &context, const CCommand &args);
+
+private:
+	static void OnCvarChanged(ConVarRefAbstract *ref, CSplitScreenSlot slot, const char *newValue, const char *oldValue,
+							  ConVarUserInfoSet_t *userinfo);
+
+	KHook::Virtual<ICvar, void, ConCommandRef, const CCommandContext &, const CCommand &> *m_hook = nullptr;
+	ICvar *m_cvar = nullptr;
+	IVEngineServer2 *m_engine = nullptr;
+	Commands m_commands = Commands::Off;
+	bool m_cvars = false;
+};
+
+#endif // _INCLUDE_CS2LOGGING_COMMAND_LOG_H_

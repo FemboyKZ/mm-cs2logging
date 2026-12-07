@@ -1,5 +1,6 @@
 #include "console_log.h"
 
+#include "secrets.h"
 #include "stdout_capture.h"
 #include "utils/log.h"
 
@@ -301,6 +302,8 @@ void ConsoleLog::WriterLoop()
 					std::fwrite(header.data(), 1, header.size(), m_file);
 				}
 			}
+			// One tier0 message is never split across batches, so the startup command line is redacted whole.
+			secrets::Redact(batch);
 			if (m_file)
 			{
 				std::fwrite(batch.data(), 1, batch.size(), m_file);

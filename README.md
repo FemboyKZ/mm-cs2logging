@@ -8,6 +8,8 @@ Saves every logging channel with timestamps, plus the console the engine kept in
 On Linux it also saves what is printed straight to stdout/stderr.
 It also logs Steam connection changes with the result codes the engine leaves out, and starts each file with the Steam state.
 On Linux it also logs crashes with the crashing thread's stack, stop signals with their sender, and main thread stalls.
+Commands and cvar changes are logged too.
+Passwords, tokens, API keys, `sv_setsteamaccount` and `dathost_game_server_id` are hidden, including in the startup command line.
 
 ## Usage
 
@@ -32,6 +34,8 @@ On Linux it also logs crashes with the crashing thread's stack, stop signals wit
 ---- live ----
 [2026-12-07 04:16:32.123] [General] Connection to Steam servers lost.
 [2026-12-07 04:16:32.124] [CS2Logging] (warning) [CS2Logging] [WARN] Lost the connection to Steam: NoConnection (3), Steam keeps retrying.
+[2026-12-07 04:16:32.124] [CS2Logging] [CS2Logging] [INFO] Command: changelevel kz_azure
+[2026-12-07 04:16:32.124] [CS2Logging] [CS2Logging] [INFO] Cvar mp_timelimit: 30 -> 60
 [2026-12-07 04:16:32.125] [CS2RTV] (warning) [CS2RTV] [WARN] Workshop: Steam failed to download 3835360980, result 3.
 [2026-12-07 04:16:33.480] [stderr] ...
 ---- SIGSEGV at address 0x0 in thread 4127 "cs2" (main thread) ----
@@ -47,11 +51,13 @@ Frames are `module+offset` as IDA shows that build's binary; `(stack scan)` fram
 
 `cfg/cs2logging/core.cfg`:
 
-| Key              | Default | Meaning                                                                            |
-| ---------------- | ------- | ---------------------------------------------------------------------------------- |
-| `retention_days` | `14`    | Log files older than this are deleted at start and at midnight, `0` keeps them all |
-| `capture_stdout` | `1`     | Also save what libraries print to stdout/stderr, Linux only                        |
-| `hang_seconds`   | `30`    | Log the main thread's stack after this long without a frame, `0` turns it off      |
+| Key              | Default  | Meaning                                                                            |
+| ---------------- | -------- | ---------------------------------------------------------------------------------- |
+| `retention_days` | `14`     | Log files older than this are deleted at start and at midnight, `0` keeps them all |
+| `capture_stdout` | `1`      | Also save what libraries print to stdout/stderr, Linux only                        |
+| `hang_seconds`   | `30`     | Log the main thread's stack after this long without a frame, `0` turns it off      |
+| `log_commands`   | `server` | `off`, `server` (console, rcon, cfg files, plugins) or `all` (players' too)        |
+| `log_cvars`      | `1`      | Log each cvar change with its old and new value                                    |
 
 ### Limits
 
@@ -62,6 +68,8 @@ Frames are `module+offset` as IDA shows that build's binary; `(stack scan)` fram
   - Raw `syscall` output is not seen.
   - A `write` to stdout/stderr from an unreadable buffer crashes instead of returning `EFAULT`.
 - Crash reports are best effort. glibc's own fatal messages (`double free or corruption`) are not in the file, nor is a stack overflow off the main thread.
+  If the writer is stuck when the server crashes, the lines it still holds are saved without hiding secrets.
+- `log_commands` can't tell the console, rcon, cfg files and plugins apart, so every map load logs its cfg files' commands.
 - `hang_seconds` starts with the Steam game server, whose callbacks count the frames. On Windows it logs no stack.
 
 ## Building
