@@ -47,6 +47,7 @@ private:
 	void CollectStdout(std::vector<std::string> &tier0Lines, bool final, std::string &batch);
 	void SplitLines(Stream &stream, const std::string &data, double now, const std::string &stamp);
 	void OpenFile();
+	void NoteWrite(bool written, size_t bytes, int error);
 	void PurgeOldFiles();
 
 	std::filesystem::path m_dir;
@@ -71,6 +72,8 @@ private:
 	std::thread m_writer;
 	FILE *m_file = nullptr;
 	int m_fileDay = -1;
+	bool m_writeFailing = false;
+	size_t m_lostBytes = 0;
 	Stream m_streams[2] = {{"stdout", {}, 0.0}, {"stderr", {}, 0.0}};
 	std::deque<Held> m_held;
 	std::unordered_map<std::string, std::deque<double>> m_seen;

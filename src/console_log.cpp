@@ -7,6 +7,7 @@
 #include <tier0/utlstring.h>
 #include <tier0/utlvector.h>
 
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <ctime>
@@ -90,14 +91,9 @@ void ConsoleLog::Start(const fs::path &dir, int retentionDays, bool captureStdou
 	m_capturing = captureStdout;
 	m_collectTier0Lines = captureStdout;
 
-	std::error_code ec;
-	fs::create_directories(m_dir, ec);
 	PurgeOldFiles();
+	// A failure is reported, and the file retried, by the writer's first batch.
 	OpenFile();
-	if (!m_file)
-	{
-		MMU_LOG_WARN("Could not create a log file in %s, the console is not saved.\n", m_dir.string().c_str());
-	}
 
 	// Before reading the history, so a line logged in between shows twice rather than never.
 	LoggingSystem_RegisterLoggingListener(this);
@@ -279,20 +275,20 @@ void ConsoleLog::WriterLoop()
 
 		if (!batch.empty())
 		{
-			if (DayKey(LocalTime(std::time(nullptr))) != m_fileDay)
+			if (m_file && DayKey(LocalTime(std::time(nullptr))) != m_fileDay)
 			{
-				if (m_file)
-				{
-					m_fd.store(-1);
-					std::fclose(m_file);
-				}
-				OpenFile();
+				m_fd.store(-1);
+				std::fclose(m_file);
+				m_file = nullptr;
 				PurgeOldFiles();
-				if (!m_file)
-				{
-					MMU_LOG_WARN("Could not create a new log file in %s, the console is not saved until tomorrow.\n", m_dir.string().c_str());
-				}
-				else
+			}
+			// Also the retry after a file that could not be created.
+			int error = 0;
+			if (!m_file)
+			{
+				OpenFile();
+				error = errno;
+				if (m_file)
 				{
 					std::string header;
 					{
@@ -304,11 +300,13 @@ void ConsoleLog::WriterLoop()
 			}
 			// One tier0 message is never split across batches, so the startup command line is redacted whole.
 			secrets::Redact(batch);
+			bool written = false;
 			if (m_file)
 			{
-				std::fwrite(batch.data(), 1, batch.size(), m_file);
-				std::fflush(m_file);
+				written = std::fwrite(batch.data(), 1, batch.size(), m_file) == batch.size();
+				error = errno;
 			}
+			NoteWrite(written, batch.size(), error);
 			batch.clear();
 		}
 		m_flushDone.store(flushWanted);
@@ -420,9 +418,37 @@ void ConsoleLog::OpenFile()
 	const std::tm tm = LocalTime(std::time(nullptr));
 	char name[64];
 	std::strftime(name, sizeof(name), "console_%Y-%m-%d_%H-%M-%S.log", &tm);
+	std::error_code ec;
+	fs::create_directories(m_dir, ec);
 	m_file = std::fopen((m_dir / name).string().c_str(), "ab");
 	m_fileDay = DayKey(tm);
 	m_fd.store(m_file ? fileno(m_file) : -1);
+	// Each batch is one write; a buffer would keep a failed write's data and save it once writing works again.
+	if (m_file)
+	{
+		std::setvbuf(m_file, nullptr, _IONBF, 0);
+	}
+}
+
+void ConsoleLog::NoteWrite(bool written, size_t bytes, int error)
+{
+	if (!written)
+	{
+		m_lostBytes += bytes;
+		if (!m_writeFailing)
+		{
+			m_writeFailing = true;
+			MMU_LOG_WARN("Could not save the console to %s: %s. Lines are dropped until it works again.\n", m_dir.string().c_str(),
+						 std::strerror(error));
+		}
+		return;
+	}
+	if (m_writeFailing)
+	{
+		m_writeFailing = false;
+		MMU_LOG_WARN("Saving the console again, %zu bytes were dropped.\n", m_lostBytes);
+		m_lostBytes = 0;
+	}
 }
 
 void ConsoleLog::PurgeOldFiles()
