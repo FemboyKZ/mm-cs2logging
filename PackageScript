@@ -1,0 +1,11 @@
+# vim: set ts=2 sw=2 tw=99 noet ft=python:
+import os
+
+
+def PackageExtras(package):
+    package.addGameFiles("cfg/cs2logging", ["configs/core.cfg"])
+
+
+shared = os.path.join(builder.sourcePath, "mm-utils", "build", "package.ambuild")
+builder.AddConfigureFile(shared)
+exec(compile(open(shared, encoding="utf-8").read(), shared, "exec"))

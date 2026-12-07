@@ -1,0 +1,8 @@
+services:
+  build:
+    image: ghcr.io/femboykz/build-containers:steamrt3
+    working_dir: /app
+    volumes:
+      - .:/app
+      - ./output:/app/build
+    command: /bin/bash ./mm-utils/build/docker-entrypoint.sh

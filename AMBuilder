@@ -1,0 +1,17 @@
+# vim: set sts=2 ts=8 sw=2 tw=99 et ft=python:
+for sdk_target in MMSPlugin.sdk_targets:
+    sdk = sdk_target.sdk
+    cxx = sdk_target.cxx
+
+    binary = MMSPlugin.HL2Library(
+        builder, cxx, f'{MMSPlugin.metadata["name"]}.{sdk["name"]}', sdk
+    )
+
+    binary.sources += [
+        "src/cs2logging.cpp",
+        "src/console_log.cpp",
+        "mm-utils/utils/log.cpp",
+    ]
+
+    nodes = builder.Add(binary)
+    MMSPlugin.binaries += [nodes]

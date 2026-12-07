@@ -1,0 +1,29 @@
+# vim: set sts=2 ts=8 sw=2 tw=99 et ft=python:
+import os
+
+
+def additionalLibs(context, binary, sdk):
+    return []
+
+
+def additionalDefines(context, binary, sdk):
+    return []
+
+
+def additionalIncludes(context, binary, sdk):
+    return [
+        os.path.join(builder.sourcePath, "mm-utils"),
+        os.path.join(builder.sourcePath, "src"),
+    ]
+
+
+shared = os.path.join(builder.sourcePath, "mm-utils", "build", "plugin.ambuild")
+builder.AddConfigureFile(shared)
+exec(compile(open(shared, encoding="utf-8").read(), shared, "exec"))
+
+BuildScripts = [
+    "AMBuilder",
+    "PackageScript",
+]
+
+builder.Build(BuildScripts, {"MMSPlugin": MMSPlugin})

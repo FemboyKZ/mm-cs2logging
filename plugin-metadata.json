@@ -1,0 +1,11 @@
+{
+    "name": "cs2logging",
+    "alias": "cs2log",
+    "display_name": "CS2 Logging",
+    "description": "Saves the server console to log files.",
+    "author": "jvnipers",
+    "url": "https://github.com/FemboyKZ/mm-cs2logging",
+    "log_tag": "CS2LOGGING",
+    "license": "GPL-3.0",
+    "version": "{{git-describe}}"
+}
