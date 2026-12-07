@@ -10,6 +10,7 @@ for sdk_target in MMSPlugin.sdk_targets:
     binary.sources += [
         "src/cs2logging.cpp",
         "src/console_log.cpp",
+        "src/stdout_capture.cpp",
         "mm-utils/utils/log.cpp",
     ]
 

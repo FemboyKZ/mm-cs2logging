@@ -5,39 +5,67 @@
 
 #include <condition_variable>
 #include <cstdio>
+#include <deque>
 #include <filesystem>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <vector>
 
-// Every console line, from all channels, written to dated files from a thread of its own.
 class ConsoleLog final : public ILoggingListener
 {
 public:
-	// retentionDays 0 keeps every file.
-	void Start(const std::filesystem::path &dir, int retentionDays);
+	void Start(const std::filesystem::path &dir, int retentionDays, bool captureStdout);
 	void Stop();
 
 	void Log(const LoggingContext_t *pContext, const tchar *pMessage) override;
 
 private:
+	struct Stream
+	{
+		const char *tag;
+		std::string partial;
+		double partialSince = 0.0;
+	};
+
+	struct Held
+	{
+		double time;
+		std::string stamp;
+		const char *tag;
+		std::string text;
+	};
+
 	void WriterLoop();
+	void CollectStdout(std::vector<std::string> &tier0Lines, bool final, std::string &batch);
+	void SplitLines(Stream &stream, const std::string &data, double now, const std::string &stamp);
 	void OpenFile();
 	void PurgeOldFiles();
 
 	std::filesystem::path m_dir;
 	int m_retentionDays = 0;
+	// Set before the listener is registered.
+	bool m_collectTier0Lines = false;
+	bool m_capturing = false;
 
-	// Called inside tier0's logging lock from any thread, so Log() only appends here.
+	// Log() runs inside tier0's logging lock on any thread, so it only appends.
 	std::mutex m_mutex;
 	std::condition_variable m_wake;
 	std::string m_pending;
 	bool m_atLineStart = true;
 	bool m_stop = false;
+	std::string m_tier0Line;
+	std::vector<std::string> m_tier0Lines;
 
+	// Writer thread only.
 	std::thread m_writer;
 	FILE *m_file = nullptr;
 	int m_fileDay = -1;
+	Stream m_streams[2] = {{"stdout", {}, 0.0}, {"stderr", {}, 0.0}};
+	std::deque<Held> m_held;
+	std::unordered_map<std::string, std::deque<double>> m_seen;
+	std::deque<std::pair<double, std::string>> m_seenOrder;
 };
 
 #endif // _INCLUDE_CS2LOGGING_CONSOLE_LOG_H_

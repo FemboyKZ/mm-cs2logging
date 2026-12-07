@@ -1,5 +1,6 @@
 #include "console_log.h"
 
+#include "stdout_capture.h"
 #include "utils/log.h"
 
 #include <tier0/utlstring.h>
@@ -14,6 +15,18 @@ namespace fs = std::filesystem;
 
 namespace
 {
+	constexpr auto kDrainInterval = std::chrono::milliseconds(100);
+	// The engine's stdout echo of a tier0 line lags, a lot when stdout is buffered.
+	constexpr double kHoldSeconds = 0.5;
+	constexpr double kSeenSeconds = 60.0;
+	constexpr size_t kSeenMax = 50000;
+	constexpr double kPartialSeconds = 2.0;
+
+	double Now()
+	{
+		return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+	}
+
 	std::tm LocalTime(std::time_t t)
 	{
 		std::tm tm {};
@@ -58,10 +71,12 @@ namespace
 	}
 } // namespace
 
-void ConsoleLog::Start(const fs::path &dir, int retentionDays)
+void ConsoleLog::Start(const fs::path &dir, int retentionDays, bool captureStdout)
 {
 	m_dir = dir;
 	m_retentionDays = retentionDays;
+	m_capturing = captureStdout;
+	m_collectTier0Lines = captureStdout;
 
 	std::error_code ec;
 	fs::create_directories(m_dir, ec);
@@ -75,7 +90,6 @@ void ConsoleLog::Start(const fs::path &dir, int retentionDays)
 	// Before reading the history, so a line logged in between shows twice rather than never.
 	LoggingSystem_RegisterLoggingListener(this);
 
-	// The engine keeps the console since its own start, up to a line limit.
 	CUtlVector<CUtlString, int, CUtlVectorMemory_Growable<CUtlString, int, 0>> history;
 	LoggingSystem_GetLogCapture(&history, false);
 
@@ -97,6 +111,14 @@ void ConsoleLog::Start(const fs::path &dir, int retentionDays)
 		m_pending.insert(0, head);
 		m_stop = false;
 	}
+
+	// After the listener, so every tier0 line the engine also prints to stdout has its match.
+	std::string error;
+	if (m_capturing && !stdout_capture::Start(error))
+	{
+		m_capturing = false;
+		MMU_LOG_WARN("Not capturing stdout/stderr, only the engine's console is saved: %s.\n", error.c_str());
+	}
 	m_writer = std::thread(&ConsoleLog::WriterLoop, this);
 }
 
@@ -108,6 +130,10 @@ void ConsoleLog::Stop()
 	}
 
 	LoggingSystem_UnregisterLoggingListener(this);
+	if (m_capturing)
+	{
+		stdout_capture::Stop();
+	}
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
 		m_stop = true;
@@ -152,6 +178,20 @@ void ConsoleLog::Log(const LoggingContext_t *pContext, const tchar *pMessage)
 		const char *end = newline ? newline + 1 : p + std::strlen(p);
 		m_pending.append(p, end);
 		m_atLineStart = newline != nullptr;
+
+		if (m_collectTier0Lines)
+		{
+			m_tier0Line.append(p, newline ? newline : end);
+			if (newline)
+			{
+				if (!m_tier0Line.empty() && m_tier0Line.back() == '\r')
+				{
+					m_tier0Line.pop_back();
+				}
+				m_tier0Lines.push_back(std::move(m_tier0Line));
+				m_tier0Line.clear();
+			}
+		}
 		p = end;
 	}
 	m_wake.notify_one();
@@ -160,15 +200,31 @@ void ConsoleLog::Log(const LoggingContext_t *pContext, const tchar *pMessage)
 void ConsoleLog::WriterLoop()
 {
 	std::string batch;
+	std::vector<std::string> tier0Lines;
 	for (;;)
 	{
 		bool stop;
 		{
 			std::unique_lock<std::mutex> lock(m_mutex);
-			m_wake.wait(lock, [this] { return m_stop || !m_pending.empty(); });
+			// The hooks can't wake this thread, so with them it polls.
+			if (m_capturing)
+			{
+				m_wake.wait_for(lock, kDrainInterval, [this] { return m_stop; });
+			}
+			else
+			{
+				m_wake.wait(lock, [this] { return m_stop || !m_pending.empty(); });
+			}
 			batch.swap(m_pending);
+			tier0Lines.swap(m_tier0Lines);
 			stop = m_stop;
 		}
+
+		if (m_capturing)
+		{
+			CollectStdout(tier0Lines, stop, batch);
+		}
+		tier0Lines.clear();
 
 		if (!batch.empty())
 		{
@@ -197,6 +253,101 @@ void ConsoleLog::WriterLoop()
 		{
 			return;
 		}
+	}
+}
+
+// Stdout lines matching a recent tier0 line are the engine's echo and are dropped.
+void ConsoleLog::CollectStdout(std::vector<std::string> &tier0Lines, bool final, std::string &batch)
+{
+	const double now = Now();
+	for (std::string &line : tier0Lines)
+	{
+		m_seen[line].push_back(now);
+		m_seenOrder.emplace_back(now, std::move(line));
+	}
+
+	std::string out, err;
+	size_t dropped = 0;
+	stdout_capture::Drain(out, err, dropped);
+	const std::string stamp = Timestamp();
+	SplitLines(m_streams[0], out, now, stamp);
+	SplitLines(m_streams[1], err, now, stamp);
+	for (Stream &stream : m_streams)
+	{
+		if (!stream.partial.empty() && (final || now - stream.partialSince >= kPartialSeconds))
+		{
+			m_held.push_back({now, stamp, stream.tag, std::move(stream.partial)});
+			stream.partial.clear();
+		}
+	}
+
+	while (!m_held.empty() && (final || now - m_held.front().time >= kHoldSeconds))
+	{
+		Held &held = m_held.front();
+		auto seen = m_seen.find(held.text);
+		if (seen != m_seen.end())
+		{
+			seen->second.pop_front();
+			if (seen->second.empty())
+			{
+				m_seen.erase(seen);
+			}
+		}
+		else
+		{
+			batch += held.stamp;
+			batch += '[';
+			batch += held.tag;
+			batch += "] ";
+			batch += held.text;
+			batch += '\n';
+		}
+		m_held.pop_front();
+	}
+
+	if (dropped)
+	{
+		batch += stamp + "[cs2logging] " + std::to_string(dropped) + " bytes written to stdout/stderr could not be saved\n";
+	}
+
+	// A copy already matched leaves its time behind in m_seenOrder, so only the front time of its line is removed.
+	while (!m_seenOrder.empty() && (now - m_seenOrder.front().first > kSeenSeconds || m_seenOrder.size() > kSeenMax))
+	{
+		auto seen = m_seen.find(m_seenOrder.front().second);
+		if (seen != m_seen.end() && seen->second.front() == m_seenOrder.front().first)
+		{
+			seen->second.pop_front();
+			if (seen->second.empty())
+			{
+				m_seen.erase(seen);
+			}
+		}
+		m_seenOrder.pop_front();
+	}
+}
+
+void ConsoleLog::SplitLines(Stream &stream, const std::string &data, double now, const std::string &stamp)
+{
+	for (size_t pos = 0; pos < data.size();)
+	{
+		const size_t newline = data.find('\n', pos);
+		const size_t end = newline == std::string::npos ? data.size() : newline;
+		if (stream.partial.empty())
+		{
+			stream.partialSince = now;
+		}
+		stream.partial.append(data, pos, end - pos);
+		if (newline == std::string::npos)
+		{
+			break;
+		}
+		if (!stream.partial.empty() && stream.partial.back() == '\r')
+		{
+			stream.partial.pop_back();
+		}
+		m_held.push_back({now, stamp, stream.tag, std::move(stream.partial)});
+		stream.partial.clear();
+		pos = newline + 1;
 	}
 }
 

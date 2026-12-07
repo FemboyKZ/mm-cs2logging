@@ -20,11 +20,22 @@ namespace
 	struct Config
 	{
 		int retentionDays = 14;
+		bool captureStdout = true;
 	};
 
 	void OnConfigKey(const std::string &section, const std::string &key, const std::string &value, void *userdata)
 	{
 		auto *config = static_cast<Config *>(userdata);
+		if (key == "capture_stdout")
+		{
+			if (value != "0" && value != "1")
+			{
+				MMU_LOG_WARN("core.cfg: capture_stdout \"%s\" is not 0 or 1, keeping %d.\n", value.c_str(), config->captureStdout ? 1 : 0);
+				return;
+			}
+			config->captureStdout = value == "1";
+			return;
+		}
 		if (key != "retention_days")
 		{
 			MMU_LOG_WARN("core.cfg: unknown key \"%s\".\n", key.c_str());
@@ -55,7 +66,14 @@ bool CS2LoggingPlugin::Load(PluginId id, ISmmAPI *ismm, char *error, size_t maxl
 		MMU_LOG_WARN("cfg/cs2logging/core.cfg not found, using the defaults.\n");
 	}
 
-	g_ConsoleLog.Start(base / "addons" / "cs2logging" / "logs", config.retentionDays);
+#ifndef __linux__
+	if (config.captureStdout)
+	{
+		MMU_LOG_INFO("capture_stdout is Linux only, only the engine's console is saved.\n");
+		config.captureStdout = false;
+	}
+#endif
+	g_ConsoleLog.Start(base / "addons" / "cs2logging" / "logs", config.retentionDays, config.captureStdout);
 
 	if (config.retentionDays > 0)
 	{

@@ -4,8 +4,8 @@
 
 Metamod: Source plugin that saves the CS2 server console to log files, for hosts whose panel keeps no console log.
 
-Every line from every logging channel (engine, game, Metamod and its plugins) is written with a timestamp and its channel, warnings and errors marked.
-At load the plugin also writes the console the engine kept in memory since it started, so most of the startup is in the file too.
+Saves every logging channel with timestamps, plus the console the engine kept in memory before the plugin loaded.
+On Linux it also saves what is printed straight to stdout/stderr.
 
 ## Usage
 
@@ -21,7 +21,7 @@ At load the plugin also writes the console the engine kept in memory since it st
 
 ### Log files
 
-`addons/cs2logging/logs/console_<date>_<time>.log`, a new file at every server start and at midnight.
+`addons/cs2logging/logs/console_<date>_<time>.log`, new at every server start and at midnight.
 
 ```log
 ---- console before cs2logging loaded, <n> lines (the engine keeps up to <limit>) ----
@@ -29,6 +29,7 @@ At load the plugin also writes the console the engine kept in memory since it st
 ---- live ----
 [2026-12-07 04:16:32.123] [General] Connection to Steam servers lost.
 [2026-12-07 04:16:32.125] [CS2RTV] (warning) [CS2RTV] [WARN] Workshop: Steam failed to download 3835360980, result 3.
+[2026-12-07 04:16:33.480] [stderr] ...
 ```
 
 ### Configuration
@@ -38,11 +39,16 @@ At load the plugin also writes the console the engine kept in memory since it st
 | Key              | Default | Meaning                                                                            |
 | ---------------- | ------- | ---------------------------------------------------------------------------------- |
 | `retention_days` | `14`    | Log files older than this are deleted at start and at midnight, `0` keeps them all |
+| `capture_stdout` | `1`     | Also save what libraries print to stdout/stderr, Linux only                        |
 
 ### Limits
 
-- The startup part only goes back as far as the engine's in-memory history, its line limit is in the file's first line.
-- Text a library prints straight to the process output, without the engine's logging, is not seen.
+- The startup history stops at the engine's line limit, shown in the file's first line.
+- `capture_stdout`:
+  - Only works on glibc builds whose `write`/`writev` it recognises (2.31, 2.36, 2.41), else it warns and is off.
+  - Lines arrive about 0.5 s late, the last 0.5 s before a crash can be lost.
+  - Raw `syscall` output is not seen.
+  - A `write` to stdout/stderr from an unreadable buffer crashes instead of returning `EFAULT`.
 
 ## Building
 
