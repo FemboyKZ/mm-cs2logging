@@ -12,6 +12,9 @@ for sdk_target in MMSPlugin.sdk_targets:
         "src/console_log.cpp",
         "src/stdout_capture.cpp",
         "src/steam_state.cpp",
+        "src/stack_trace.cpp",
+        "src/fatal_signals.cpp",
+        "src/hang_watch.cpp",
         "mm-utils/utils/log.cpp",
     ]
 

@@ -3,6 +3,7 @@
 
 #include <tier0/logging.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
@@ -19,6 +20,10 @@ public:
 	void Start(const std::filesystem::path &dir, int retentionDays, bool captureStdout);
 	void Stop();
 	void SetFileHeader(const std::string &line);
+#ifdef __linux__
+	// For a signal handler: has the writer save what is queued, for up to 1 s. Returns the file's descriptor or -1.
+	int FlushForSignal();
+#endif
 
 	void Log(const LoggingContext_t *pContext, const tchar *pMessage) override;
 
@@ -58,6 +63,9 @@ private:
 	std::string m_fileHeader;
 	std::string m_tier0Line;
 	std::vector<std::string> m_tier0Lines;
+	std::atomic<unsigned> m_flushWanted {0};
+	std::atomic<unsigned> m_flushDone {0};
+	std::atomic<int> m_fd {-1};
 
 	// Writer thread only.
 	std::thread m_writer;

@@ -7,6 +7,7 @@ Metamod: Source plugin that saves the CS2 server console to log files, for hosts
 Saves every logging channel with timestamps, plus the console the engine kept in memory before the plugin loaded.
 On Linux it also saves what is printed straight to stdout/stderr.
 It also logs Steam connection changes with the result codes the engine leaves out, and starts each file with the Steam state.
+On Linux it also logs crashes with the crashing thread's stack, stop signals with their sender, and main thread stalls.
 
 ## Usage
 
@@ -33,7 +34,14 @@ It also logs Steam connection changes with the result codes the engine leaves ou
 [2026-12-07 04:16:32.124] [CS2Logging] (warning) [CS2Logging] [WARN] Lost the connection to Steam: NoConnection (3), Steam keeps retrying.
 [2026-12-07 04:16:32.125] [CS2RTV] (warning) [CS2RTV] [WARN] Workshop: Steam failed to download 3835360980, result 3.
 [2026-12-07 04:16:33.480] [stderr] ...
+---- SIGSEGV at address 0x0 in thread 4127 "cs2" (main thread) ----
+  #0 libserver.so+0x1a2b3c
+  #1 libserver.so+0x19f0e1
+  ...
+---- end of SIGSEGV ----
 ```
+
+Frames are `module+offset` as IDA shows that build's binary; `(stack scan)` frames can be stale.
 
 ### Configuration
 
@@ -43,6 +51,7 @@ It also logs Steam connection changes with the result codes the engine leaves ou
 | ---------------- | ------- | ---------------------------------------------------------------------------------- |
 | `retention_days` | `14`    | Log files older than this are deleted at start and at midnight, `0` keeps them all |
 | `capture_stdout` | `1`     | Also save what libraries print to stdout/stderr, Linux only                        |
+| `hang_seconds`   | `30`    | Log the main thread's stack after this long without a frame, `0` turns it off      |
 
 ### Limits
 
@@ -52,6 +61,8 @@ It also logs Steam connection changes with the result codes the engine leaves ou
   - Lines arrive about 0.5 s late, the last 0.5 s before a crash can be lost.
   - Raw `syscall` output is not seen.
   - A `write` to stdout/stderr from an unreadable buffer crashes instead of returning `EFAULT`.
+- Crash reports are best effort. glibc's own fatal messages (`double free or corruption`) are not in the file, nor is a stack overflow off the main thread.
+- `hang_seconds` starts with the Steam game server, whose callbacks count the frames. On Windows it logs no stack.
 
 ## Building
 

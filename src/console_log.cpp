@@ -11,6 +11,12 @@
 #include <ctime>
 #include <system_error>
 
+#ifdef __linux__
+#include <pthread.h>
+#include <time.h>
+#include <unistd.h>
+#endif
+
 namespace fs = std::filesystem;
 
 namespace
@@ -154,10 +160,41 @@ void ConsoleLog::Stop()
 
 	if (m_file)
 	{
+		m_fd.store(-1);
 		std::fclose(m_file);
 		m_file = nullptr;
 	}
 }
+
+#ifdef __linux__
+// No allocation and no blocking lock: the crashed thread may hold any of them.
+int ConsoleLog::FlushForSignal()
+{
+	if (!pthread_equal(pthread_self(), m_writer.native_handle()))
+	{
+		const unsigned wanted = m_flushWanted.fetch_add(1) + 1;
+		for (int i = 0; i < 200 && static_cast<int>(m_flushDone.load() - wanted) < 0; i++)
+		{
+			const timespec delay {0, 5'000'000};
+			nanosleep(&delay, nullptr);
+		}
+		if (static_cast<int>(m_flushDone.load() - wanted) >= 0)
+		{
+			return m_fd.load();
+		}
+	}
+
+	// The writer is this thread, or stuck.
+	const int fd = m_fd.load();
+	if (fd >= 0 && m_mutex.try_lock())
+	{
+		(void)!write(fd, m_pending.data(), m_pending.size());
+		m_pending.clear();
+		m_mutex.unlock();
+	}
+	return fd;
+}
+#endif
 
 // Never logs: anything logged from here comes straight back.
 void ConsoleLog::Log(const LoggingContext_t *pContext, const tchar *pMessage)
@@ -221,25 +258,21 @@ void ConsoleLog::WriterLoop()
 	for (;;)
 	{
 		bool stop;
+		unsigned flushWanted;
 		{
 			std::unique_lock<std::mutex> lock(m_mutex);
-			// The hooks can't wake this thread, so with them it polls.
-			if (m_capturing)
-			{
-				m_wake.wait_for(lock, kDrainInterval, [this] { return m_stop; });
-			}
-			else
-			{
-				m_wake.wait(lock, [this] { return m_stop || !m_pending.empty(); });
-			}
+			// Neither the hooks nor a signal handler can wake this thread, so it polls.
+			m_wake.wait_for(lock, kDrainInterval,
+							[this] { return m_stop || (!m_capturing && !m_pending.empty()) || m_flushWanted.load() != m_flushDone.load(); });
 			batch.swap(m_pending);
 			tier0Lines.swap(m_tier0Lines);
 			stop = m_stop;
+			flushWanted = m_flushWanted.load();
 		}
 
 		if (m_capturing)
 		{
-			CollectStdout(tier0Lines, stop, batch);
+			CollectStdout(tier0Lines, stop || flushWanted != m_flushDone.load(), batch);
 		}
 		tier0Lines.clear();
 
@@ -249,6 +282,7 @@ void ConsoleLog::WriterLoop()
 			{
 				if (m_file)
 				{
+					m_fd.store(-1);
 					std::fclose(m_file);
 				}
 				OpenFile();
@@ -274,6 +308,7 @@ void ConsoleLog::WriterLoop()
 			}
 			batch.clear();
 		}
+		m_flushDone.store(flushWanted);
 
 		if (stop)
 		{
@@ -384,6 +419,7 @@ void ConsoleLog::OpenFile()
 	std::strftime(name, sizeof(name), "console_%Y-%m-%d_%H-%M-%S.log", &tm);
 	m_file = std::fopen((m_dir / name).string().c_str(), "ab");
 	m_fileDay = DayKey(tm);
+	m_fd.store(m_file ? fileno(m_file) : -1);
 }
 
 void ConsoleLog::PurgeOldFiles()
