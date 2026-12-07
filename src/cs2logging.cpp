@@ -1,6 +1,7 @@
 #include "cs2logging.h"
 
 #include "console_log.h"
+#include "steam_state.h"
 #include "utils/kv_parser.h"
 #include "utils/log.h"
 
@@ -16,6 +17,7 @@ PLUGIN_GLOBALVARS();
 namespace
 {
 	ConsoleLog g_ConsoleLog;
+	SteamState g_SteamState;
 
 	struct Config
 	{
@@ -73,6 +75,8 @@ bool CS2LoggingPlugin::Load(PluginId id, ISmmAPI *ismm, char *error, size_t maxl
 		config.captureStdout = false;
 	}
 #endif
+	// First, so the first file starts with the Steam state.
+	g_SteamState.Start([](const std::string &summary) { g_ConsoleLog.SetFileHeader(summary); });
 	g_ConsoleLog.Start(base / "addons" / "cs2logging" / "logs", config.retentionDays, config.captureStdout);
 
 	if (config.retentionDays > 0)
@@ -89,6 +93,7 @@ bool CS2LoggingPlugin::Load(PluginId id, ISmmAPI *ismm, char *error, size_t maxl
 bool CS2LoggingPlugin::Unload(char *error, size_t maxlen)
 {
 	MMU_LOG_INFO("Plugin unloaded.\n");
+	g_SteamState.Stop();
 	g_ConsoleLog.Stop();
 	mmu::log::Shutdown();
 	return true;

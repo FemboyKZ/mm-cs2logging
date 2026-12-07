@@ -6,6 +6,7 @@ Metamod: Source plugin that saves the CS2 server console to log files, for hosts
 
 Saves every logging channel with timestamps, plus the console the engine kept in memory before the plugin loaded.
 On Linux it also saves what is printed straight to stdout/stderr.
+It also logs Steam connection changes with the result codes the engine leaves out, and starts each file with the Steam state.
 
 ## Usage
 
@@ -24,10 +25,12 @@ On Linux it also saves what is printed straight to stdout/stderr.
 `addons/cs2logging/logs/console_<date>_<time>.log`, new at every server start and at midnight.
 
 ```log
+---- Steam: logged on, SteamID 90071992547409920, public IP 203.0.113.7, VAC secure ----
 ---- console before cs2logging loaded, <n> lines (the engine keeps up to <limit>) ----
 ...
 ---- live ----
 [2026-12-07 04:16:32.123] [General] Connection to Steam servers lost.
+[2026-12-07 04:16:32.124] [CS2Logging] (warning) [CS2Logging] [WARN] Lost the connection to Steam: NoConnection (3), Steam keeps retrying.
 [2026-12-07 04:16:32.125] [CS2RTV] (warning) [CS2RTV] [WARN] Workshop: Steam failed to download 3835360980, result 3.
 [2026-12-07 04:16:33.480] [stderr] ...
 ```

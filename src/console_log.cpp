@@ -43,6 +43,11 @@ namespace
 		return tm.tm_year * 400 + tm.tm_yday;
 	}
 
+	std::string HeaderLine(const std::string &header)
+	{
+		return header.empty() ? std::string() : "---- " + header + " ----\n";
+	}
+
 	std::string Timestamp()
 	{
 		using namespace std::chrono;
@@ -108,7 +113,7 @@ void ConsoleLog::Start(const fs::path &dir, int retentionDays, bool captureStdou
 
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
-		m_pending.insert(0, head);
+		m_pending.insert(0, HeaderLine(m_fileHeader) + head);
 		m_stop = false;
 	}
 
@@ -117,6 +122,12 @@ void ConsoleLog::Start(const fs::path &dir, int retentionDays, bool captureStdou
 	if (m_capturing && !stdout_capture::Start(error))
 	{
 		m_capturing = false;
+		{
+			std::lock_guard<std::mutex> lock(m_mutex);
+			m_collectTier0Lines = false;
+			m_tier0Line.clear();
+			m_tier0Lines.clear();
+		}
 		MMU_LOG_WARN("Not capturing stdout/stderr, only the engine's console is saved: %s.\n", error.c_str());
 	}
 	m_writer = std::thread(&ConsoleLog::WriterLoop, this);
@@ -197,6 +208,12 @@ void ConsoleLog::Log(const LoggingContext_t *pContext, const tchar *pMessage)
 	m_wake.notify_one();
 }
 
+void ConsoleLog::SetFileHeader(const std::string &line)
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	m_fileHeader = line;
+}
+
 void ConsoleLog::WriterLoop()
 {
 	std::string batch;
@@ -239,6 +256,15 @@ void ConsoleLog::WriterLoop()
 				if (!m_file)
 				{
 					MMU_LOG_WARN("Could not create a new log file in %s, the console is not saved until tomorrow.\n", m_dir.string().c_str());
+				}
+				else
+				{
+					std::string header;
+					{
+						std::lock_guard<std::mutex> lock(m_mutex);
+						header = HeaderLine(m_fileHeader);
+					}
+					std::fwrite(header.data(), 1, header.size(), m_file);
 				}
 			}
 			if (m_file)

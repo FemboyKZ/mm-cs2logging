@@ -11,6 +11,7 @@ for sdk_target in MMSPlugin.sdk_targets:
         "src/cs2logging.cpp",
         "src/console_log.cpp",
         "src/stdout_capture.cpp",
+        "src/steam_state.cpp",
         "mm-utils/utils/log.cpp",
     ]
 

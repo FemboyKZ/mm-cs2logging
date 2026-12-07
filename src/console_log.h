@@ -18,6 +18,7 @@ class ConsoleLog final : public ILoggingListener
 public:
 	void Start(const std::filesystem::path &dir, int retentionDays, bool captureStdout);
 	void Stop();
+	void SetFileHeader(const std::string &line);
 
 	void Log(const LoggingContext_t *pContext, const tchar *pMessage) override;
 
@@ -45,16 +46,16 @@ private:
 
 	std::filesystem::path m_dir;
 	int m_retentionDays = 0;
-	// Set before the listener is registered.
-	bool m_collectTier0Lines = false;
 	bool m_capturing = false;
 
 	// Log() runs inside tier0's logging lock on any thread, so it only appends.
 	std::mutex m_mutex;
+	bool m_collectTier0Lines = false;
 	std::condition_variable m_wake;
 	std::string m_pending;
 	bool m_atLineStart = true;
 	bool m_stop = false;
+	std::string m_fileHeader;
 	std::string m_tier0Line;
 	std::vector<std::string> m_tier0Lines;
 
