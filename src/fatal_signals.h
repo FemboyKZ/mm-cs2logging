@@ -3,7 +3,7 @@
 
 class ConsoleLog;
 
-// Logs crashes with the crashing thread's stack, and stop signals with their sender. Linux only.
+// Logs crashes with the crashing thread's stack, and stop signals with their sender.
 namespace fatal_signals
 {
 	void Start(ConsoleLog &log);

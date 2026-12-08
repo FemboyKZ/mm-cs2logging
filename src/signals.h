@@ -2,6 +2,7 @@
 #define _INCLUDE_CS2LOGGING_SIGNALS_H_
 
 #include <cstddef>
+#include <thread>
 
 #ifdef __linux__
 #include <csignal>
@@ -9,7 +10,6 @@
 
 namespace signals
 {
-#ifdef __linux__
 	// Safe in a signal handler: a fixed buffer, no allocation, no locks.
 	struct Text
 	{
@@ -22,6 +22,23 @@ namespace signals
 		void Hex(unsigned long long value);
 	};
 
+	// A HANDLE on Windows. Signal-safe.
+#ifdef _WIN32
+	using RawFile = void *;
+	inline constexpr RawFile kNoFile = nullptr;
+#else
+	using RawFile = int;
+	inline constexpr RawFile kNoFile = -1;
+#endif
+	RawFile DupRaw(RawFile file);
+	// Windows: past the stdout capture.
+	void WriteRaw(RawFile file, const char *data, size_t size);
+	void CloseRaw(RawFile file);
+
+	// Never started or joined; on Windows also ended, as at the process exit.
+	bool ThreadFinished(std::thread &thread);
+
+#ifdef __linux__
 	// /proc/<pid>/comm; a thread id works too.
 	void ProcessName(int pid, Text &out);
 
@@ -42,6 +59,9 @@ namespace signals
 		sigset_t m_previous;
 	};
 #else
+	// Its SetThreadDescription name, without allocating.
+	void ThreadName(unsigned long threadId, Text &out);
+
 	class StopSignalsBlocked
 	{
 	public:

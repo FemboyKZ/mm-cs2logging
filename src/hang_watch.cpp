@@ -95,6 +95,16 @@ namespace
 		g_unanswered |= !answered;
 		return answered ? std::string(g_sample, g_sampleLength) : "  (the main thread did not answer, it may block signals)\n";
 	}
+#else
+	stack_trace::Thread g_mainThread;
+	char g_sample[8192];
+
+	std::string SampleMainThread()
+	{
+		signals::Text text {g_sample, sizeof(g_sample)};
+		stack_trace::Sample(g_mainThread, text);
+		return std::string(g_sample, text.length);
+	}
 #endif
 } // namespace
 
@@ -107,6 +117,8 @@ void HangWatch::Start(int seconds)
 #ifdef __linux__
 	g_mainThread = pthread_self();
 	InstallSampler();
+#else
+	g_mainThread = stack_trace::ThisThread();
 #endif
 	m_hook = new KHook::Function<void>(&SteamGameServer_RunCallbacks, this, nullptr, &HangWatch::OnRunCallbacks);
 	signals::StopSignalsBlocked blocked;
@@ -129,6 +141,8 @@ void HangWatch::Stop()
 	m_thread.join();
 #ifdef __linux__
 	RemoveSampler();
+#else
+	stack_trace::Close(g_mainThread);
 #endif
 }
 
@@ -171,11 +185,7 @@ void HangWatch::Loop()
 			continue;
 		}
 		stuck = true;
-#ifdef __linux__
 		const std::string where = SampleMainThread();
 		MMU_LOG_WARN("The main thread has not run a frame for %lld s, it is at:\n%s", (NowMs() - last) / 1000, where.c_str());
-#else
-		MMU_LOG_WARN("The main thread has not run a frame for %lld s.\n", (NowMs() - last) / 1000);
-#endif
 	}
 }

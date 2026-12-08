@@ -23,10 +23,8 @@ public:
 	void Start(const std::filesystem::path &dir, int retentionDays, uint64_t maxBytes, bool captureStdout);
 	void Stop();
 	void SetFileHeader(const std::string &line);
-#ifdef __linux__
-	// For a signal handler: saves what is queued, up to 1 s. Returns a dup to close, or -1.
-	int FlushForSignal();
-#endif
+	// For a signal handler or the exit: saves what is queued, up to 1 s. Returns a dup to close, or kNoFile.
+	signals::RawFile FlushForSignal();
 
 	void Log(const LoggingContext_t *pContext, const tchar *pMessage) override;
 
@@ -65,11 +63,9 @@ private:
 	std::string m_fileHeader;
 	std::string m_tier0Line;
 	std::vector<std::string> m_tier0Lines;
-#ifdef __linux__
 	std::atomic<unsigned> m_flushWanted {0};
 	std::atomic<unsigned> m_flushDone {0};
-	std::atomic<int> m_signalFd {-1};
-#endif
+	std::atomic<signals::RawFile> m_signalFile {signals::kNoFile};
 
 	// Writer thread only.
 	std::thread m_writer;

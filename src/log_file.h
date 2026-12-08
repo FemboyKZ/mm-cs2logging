@@ -1,6 +1,8 @@
 #ifndef _INCLUDE_CS2LOGGING_LOG_FILE_H_
 #define _INCLUDE_CS2LOGGING_LOG_FILE_H_
 
+#include "signals.h"
+
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -17,10 +19,8 @@ public:
 	void Configure(const std::filesystem::path &dir, int retentionDays, uint64_t maxBytes);
 	void Write(const std::string &text, const std::string &header);
 	void Close();
-#ifdef __linux__
 	// Signal-safe. The caller closes it.
-	int Dup() const;
-#endif
+	signals::RawFile Dup() const;
 
 private:
 	bool DueToEnd() const;
@@ -37,9 +37,7 @@ private:
 	int m_day = -1;
 	bool m_failing = false;
 	size_t m_lostBytes = 0;
-#ifdef __linux__
-	std::atomic<int> m_fd {-1};
-#endif
+	std::atomic<signals::RawFile> m_raw {signals::kNoFile};
 };
 
 #endif // _INCLUDE_CS2LOGGING_LOG_FILE_H_

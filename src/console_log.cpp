@@ -12,12 +12,6 @@
 #include <ctime>
 #include <string_view>
 
-#ifdef __linux__
-#include <pthread.h>
-#include <time.h>
-#include <unistd.h>
-#endif
-
 namespace fs = std::filesystem;
 
 namespace
@@ -135,38 +129,51 @@ void ConsoleLog::Stop()
 	m_file.Close();
 }
 
-#ifdef __linux__
 // No allocation and no blocking lock: the crashed thread may hold any of them.
-int ConsoleLog::FlushForSignal()
+signals::RawFile ConsoleLog::FlushForSignal()
 {
-	if (!pthread_equal(pthread_self(), m_writer.native_handle()))
+	if (std::this_thread::get_id() != m_writer.get_id())
 	{
 		const unsigned wanted = m_flushWanted.fetch_add(1) + 1;
-		for (int i = 0; i < 200 && static_cast<int>(m_flushDone.load() - wanted) < 0; i++)
+		// At the process exit the writer may die during the wait.
+		for (int i = 0; i < 200 && static_cast<int>(m_flushDone.load() - wanted) < 0 && !signals::ThreadFinished(m_writer); i++)
 		{
-			const timespec delay {0, 5'000'000};
-			nanosleep(&delay, nullptr);
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
 		}
 		if (static_cast<int>(m_flushDone.load() - wanted) >= 0)
 		{
-			return m_signalFd.exchange(-1);
+			return m_signalFile.exchange(signals::kNoFile);
 		}
 	}
 
-	// The writer is this thread, or stuck.
-	const int fd = m_file.Dup();
-	if (fd >= 0 && m_mutex.try_lock())
+	// The writer is this thread, stuck or gone.
+	const signals::RawFile file = m_file.Dup();
+	if (file == signals::kNoFile)
 	{
-		int target = fd;
+		return file;
+	}
+	// A writer killed holding the lock keeps it: once it is gone, the queue is read without it.
+	const bool gone = signals::ThreadFinished(m_writer);
+	bool locked = m_mutex.try_lock();
+	for (int i = 0; !locked && gone && i < 10; i++)
+	{
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		locked = m_mutex.try_lock();
+	}
+	if (locked || gone)
+	{
+		signals::RawFile target = file;
 		secrets::Redact(
 			m_pending.data(), m_pending.size(),
-			[](void *context, const char *data, size_t size) { (void)!write(*static_cast<int *>(context), data, size); }, &target);
+			[](void *context, const char *data, size_t size) { signals::WriteRaw(*static_cast<signals::RawFile *>(context), data, size); }, &target);
 		m_pending.clear();
-		m_mutex.unlock();
+		if (locked)
+		{
+			m_mutex.unlock();
+		}
 	}
-	return fd;
+	return file;
 }
-#endif
 
 // Never logs: anything logged from here comes straight back.
 void ConsoleLog::Log(const LoggingContext_t *pContext, const tchar *pMessage)
@@ -226,11 +233,7 @@ void ConsoleLog::SetFileHeader(const std::string &line)
 
 bool ConsoleLog::FlushAsked() const
 {
-#ifdef __linux__
 	return m_flushWanted.load() != m_flushDone.load();
-#else
-	return false;
-#endif
 }
 
 void ConsoleLog::WriterLoop()
@@ -242,9 +245,7 @@ void ConsoleLog::WriterLoop()
 	{
 		bool stop;
 		bool flush;
-#ifdef __linux__
 		unsigned flushWanted;
-#endif
 		{
 			std::unique_lock<std::mutex> lock(m_mutex);
 			// Neither the hooks nor a signal handler can wake this thread, so it polls.
@@ -254,9 +255,7 @@ void ConsoleLog::WriterLoop()
 			header = HeaderLine(m_fileHeader);
 			stop = m_stop;
 			flush = FlushAsked();
-#ifdef __linux__
 			flushWanted = m_flushWanted.load();
-#endif
 		}
 
 		if (m_capturing)
@@ -272,17 +271,15 @@ void ConsoleLog::WriterLoop()
 			m_file.Write(batch, header);
 			batch.clear();
 		}
-#ifdef __linux__
 		if (flush)
 		{
-			const int old = m_signalFd.exchange(m_file.Dup());
-			if (old >= 0)
+			const signals::RawFile old = m_signalFile.exchange(m_file.Dup());
+			if (old != signals::kNoFile)
 			{
-				close(old);
+				signals::CloseRaw(old);
 			}
 			m_flushDone.store(flushWanted);
 		}
-#endif
 
 		if (stop)
 		{

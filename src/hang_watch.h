@@ -8,7 +8,7 @@
 #include <mutex>
 #include <thread>
 
-// Logs a main thread that runs no frame for a while, with its stack on Linux.
+// Logs a main thread that runs no frame for a while, with its stack.
 class HangWatch
 {
 public:

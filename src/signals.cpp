@@ -1,12 +1,17 @@
 #include "signals.h"
 
-#ifdef __linux__
-
 #include <cstring>
+
+#ifdef __linux__
 #include <fcntl.h>
 #include <initializer_list>
 #include <pthread.h>
 #include <unistd.h>
+#else
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <winternl.h>
+#endif
 
 namespace signals
 {
@@ -48,6 +53,27 @@ namespace signals
 			value >>= 4;
 		} while (value);
 		Add(text + n);
+	}
+
+#ifdef __linux__
+	RawFile DupRaw(RawFile file)
+	{
+		return file >= 0 ? dup(file) : -1;
+	}
+
+	void WriteRaw(RawFile file, const char *data, size_t size)
+	{
+		(void)!write(file, data, size);
+	}
+
+	void CloseRaw(RawFile file)
+	{
+		close(file);
+	}
+
+	bool ThreadFinished(std::thread &thread)
+	{
+		return !thread.joinable();
 	}
 
 	void ProcessName(int pid, Text &out)
@@ -109,6 +135,68 @@ namespace signals
 	{
 		pthread_sigmask(SIG_SETMASK, &m_previous, nullptr);
 	}
-} // namespace signals
+#else
+	namespace
+	{
+		using QueryThread = NTSTATUS(NTAPI *)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+		// At load: a crash handler may run under the loader lock.
+		const auto g_queryThread = reinterpret_cast<QueryThread>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread"));
+		// kernel32's WriteFile goes through a slot the stdout capture patches.
+		const auto g_writeFile = reinterpret_cast<decltype(&WriteFile)>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "WriteFile"));
+		constexpr ULONG kThreadNameInformation = 38;
+	} // namespace
 
-#endif // __linux__
+	RawFile DupRaw(RawFile file)
+	{
+		HANDLE copy = nullptr;
+		if (!file || !DuplicateHandle(GetCurrentProcess(), file, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS))
+		{
+			return nullptr;
+		}
+		return copy;
+	}
+
+	void WriteRaw(RawFile file, const char *data, size_t size)
+	{
+		DWORD written;
+		(g_writeFile ? g_writeFile : &WriteFile)(file, data, static_cast<DWORD>(size), &written, nullptr);
+	}
+
+	void CloseRaw(RawFile file)
+	{
+		CloseHandle(file);
+	}
+
+	bool ThreadFinished(std::thread &thread)
+	{
+		return !thread.joinable() || WaitForSingleObject(thread.native_handle(), 0) == WAIT_OBJECT_0;
+	}
+
+	void ThreadName(unsigned long threadId, Text &out)
+	{
+		HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, threadId);
+		if (!thread || !g_queryThread)
+		{
+			return;
+		}
+		alignas(8) char buffer[sizeof(UNICODE_STRING) + 128];
+		ULONG size = 0;
+		const NTSTATUS status = g_queryThread(thread, kThreadNameInformation, buffer, sizeof(buffer), &size);
+		CloseHandle(thread);
+		if (status < 0)
+		{
+			return;
+		}
+		const auto *name = reinterpret_cast<const UNICODE_STRING *>(buffer);
+		char ascii[64];
+		size_t n = 0;
+		for (size_t i = 0; i < name->Length / sizeof(wchar_t) && n + 1 < sizeof(ascii); i++)
+		{
+			const wchar_t c = name->Buffer[i];
+			ascii[n++] = c >= 0x20 && c < 0x7f ? static_cast<char>(c) : '?';
+		}
+		ascii[n] = '\0';
+		out.Add(ascii);
+	}
+#endif
+} // namespace signals

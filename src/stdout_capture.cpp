@@ -1,26 +1,84 @@
 #include "stdout_capture.h"
 
-#ifdef __linux__
-
 #include <atomic>
-#include <cerrno>
 #include <chrono>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
-#include <dlfcn.h>
 #include <initializer_list>
 #include <new>
+#include <thread>
+
+#ifdef __linux__
+#include <cerrno>
+#include <cstdio>
+#include <dlfcn.h>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>
 #include <sys/uio.h>
-#include <thread>
 #include <time.h>
 #include <unistd.h>
+#else
+#include "stack_trace.h"
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include <intrin.h>
+#include <psapi.h>
+#include <mutex>
+#endif
 
 namespace
 {
+#ifdef __linux__
+	using ThreadId = pthread_t;
+
+	ThreadId Self()
+	{
+		return pthread_self();
+	}
+
+	void Pause()
+	{
+		__builtin_ia32_pause();
+	}
+
+	void YieldCpu()
+	{
+		sched_yield();
+	}
+
+	int64_t MonotonicNs()
+	{
+		timespec now;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		return now.tv_sec * 1'000'000'000LL + now.tv_nsec;
+	}
+#else
+	using ThreadId = DWORD;
+
+	ThreadId Self()
+	{
+		return GetCurrentThreadId();
+	}
+
+	void Pause()
+	{
+		_mm_pause();
+	}
+
+	void YieldCpu()
+	{
+		SwitchToThread();
+	}
+
+	int64_t MonotonicNs()
+	{
+		return static_cast<int64_t>(GetTickCount64()) * 1'000'000;
+	}
+#endif
+
 	constexpr size_t kBufferSize = 1 << 20;
 
 	struct Buffer
@@ -33,23 +91,16 @@ namespace
 	Buffer g_buffers[2];
 	int g_active = 0;
 	std::atomic<bool> g_lock {false};
-	std::atomic<pthread_t> g_owner {0};
+	std::atomic<ThreadId> g_owner {0};
 	std::atomic<size_t> g_dropped {0};
 
 	// No allocation and no unbounded wait: these run inside malloc's error reporting and in crash handlers.
 	// A signal handler on the holder's own thread gives up at once, others yield to a descheduled holder up to kLockWaitNs.
 	constexpr int64_t kLockWaitNs = 100'000'000;
 
-	int64_t MonotonicNs()
-	{
-		timespec now;
-		clock_gettime(CLOCK_MONOTONIC, &now);
-		return now.tv_sec * 1'000'000'000LL + now.tv_nsec;
-	}
-
 	bool TryLock()
 	{
-		const pthread_t self = pthread_self();
+		const ThreadId self = Self();
 		int64_t deadline = 0;
 		for (int i = 0;; i++)
 		{
@@ -64,7 +115,7 @@ namespace
 			}
 			if (i < 1000)
 			{
-				__builtin_ia32_pause();
+				Pause();
 				continue;
 			}
 			const int64_t now = MonotonicNs();
@@ -76,7 +127,7 @@ namespace
 			{
 				return false;
 			}
-			sched_yield();
+			YieldCpu();
 		}
 	}
 
@@ -114,6 +165,40 @@ namespace
 		Unlock();
 	}
 
+	void Put(uint8_t *&at, std::initializer_list<uint8_t> bytes)
+	{
+		for (uint8_t b : bytes)
+		{
+			*at++ = b;
+		}
+	}
+
+	void PutRel(uint8_t *&at, const void *target)
+	{
+		const int32_t rel = static_cast<int32_t>(reinterpret_cast<intptr_t>(target) - reinterpret_cast<intptr_t>(at + 4));
+		std::memcpy(at, &rel, sizeof(rel));
+		at += sizeof(rel);
+	}
+
+	// A write already inside a relay still returns to it, and then skips the capture.
+	template<size_t N>
+	void StopCaptures(std::atomic<int32_t> &inside, std::atomic<void *> (&captures)[N])
+	{
+		for (std::atomic<void *> &capture : captures)
+		{
+			capture.store(nullptr);
+		}
+		for (int i = 0; i < 1000 && inside.load() != 0; i++)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+	}
+} // namespace
+
+#ifdef __linux__
+
+namespace
+{
 	// Failures keep the output, except EFAULT (nothing readable) and EAGAIN/EINTR (the caller retries).
 	size_t Written(ssize_t result, int error, size_t asked)
 	{
@@ -312,21 +397,6 @@ namespace
 	Shared *g_shared = nullptr;
 	constexpr size_t kSlot = 128; // relay, then the trampoline
 	constexpr size_t kTrampoline = 64;
-
-	void Put(uint8_t *&at, std::initializer_list<uint8_t> bytes)
-	{
-		for (uint8_t b : bytes)
-		{
-			*at++ = b;
-		}
-	}
-
-	void PutRel(uint8_t *&at, const void *target)
-	{
-		const int32_t rel = static_cast<int32_t>(reinterpret_cast<intptr_t>(target) - reinterpret_cast<intptr_t>(at + 4));
-		std::memcpy(at, &rel, sizeof(rel));
-		at += sizeof(rel);
-	}
 
 	// Entered by a jump from the start of write or writev, with its arguments in rdi, rsi, rdx and rsp % 16 == 8.
 	void EmitRelay(uint8_t *at, const uint8_t *trampoline, std::atomic<int32_t> *inside, std::atomic<void *> *capture)
@@ -562,24 +632,342 @@ namespace stdout_capture
 			return;
 		}
 
-		// A write already inside a relay still returns to it, and then skips the capture.
-		for (std::atomic<void *> &capture : g_shared->capture)
+		StopCaptures(g_shared->inside, g_shared->capture);
+	}
+} // namespace stdout_capture
+
+#else
+
+namespace
+{
+	// Stream byte flag: WriteConsoleW's UTF-16.
+	constexpr int kWide = 0x10;
+
+	// One pipe for both (2>&1) is stdout.
+	int Stream(HANDLE file)
+	{
+		return file == GetStdHandle(STD_OUTPUT_HANDLE) ? 1 : 2;
+	}
+
+	// Failures keep the output, except an unreadable buffer.
+	size_t Written(BOOL result, const DWORD *written, DWORD asked, DWORD error)
+	{
+		if (result)
 		{
-			capture.store(nullptr);
+			return written ? *written : asked;
 		}
-		for (int i = 0; i < 1000 && g_shared->inside.load() != 0; i++)
+		return error == ERROR_NOACCESS || error == ERROR_INVALID_USER_BUFFER ? 0 : asked;
+	}
+
+	// After the real call, with its arguments and result. The caller may still read GetLastError.
+	void CaptureWriteFile(HANDLE file, const void *data, DWORD size, DWORD *written, BOOL result)
+	{
+		const DWORD error = GetLastError();
+		Capture(Stream(file), data, Written(result, written, size, error));
+		SetLastError(error);
+	}
+
+	void CaptureWriteConsoleW(HANDLE file, const void *data, DWORD chars, DWORD *written, BOOL result)
+	{
+		const DWORD error = GetLastError();
+		Capture(Stream(file) | kWide, data, Written(result, written, chars, error) * sizeof(wchar_t));
+		SetLastError(error);
+	}
+
+	struct Patch
+	{
+		const char *name;
+		void *capture;
+	};
+
+	const Patch kPatches[3] = {
+		{"WriteFile", reinterpret_cast<void *>(&CaptureWriteFile)},
+		{"WriteConsoleA", reinterpret_cast<void *>(&CaptureWriteFile)},
+		{"WriteConsoleW", reinterpret_cast<void *>(&CaptureWriteConsoleW)},
+	};
+
+	struct Shared
+	{
+		std::atomic<int32_t> inside;    // threads in a capture
+		std::atomic<void *> capture[3]; // null once stopped
+		void *real[3];                  // kernelbase's
+		RUNTIME_FUNCTION functions[3];
+		alignas(4) uint8_t unwind[8];
+	};
+
+	// Never freed: a blocked write or a copied import slot may use a relay after Stop. Code page, then Shared.
+	uint8_t *g_page = nullptr;
+	Shared *g_shared = nullptr;
+	constexpr size_t kSlot = 256;
+
+	// Import slots holding kernelbase's functions; kernel32's exports jump through its own.
+	struct Slot
+	{
+		void **at;
+		int patch;
+	};
+
+	std::mutex g_slotMutex;
+	bool g_running = false;
+	Slot g_slots[2048];
+	size_t g_slotCount = 0;
+
+	void Branch8(uint8_t *at, const uint8_t *target)
+	{
+		at[-1] = static_cast<uint8_t>(target - at);
+	}
+
+	// Returns where the frame is set up, for the unwind data.
+	size_t EmitRelay(uint8_t *start, void **real, std::atomic<int32_t> *inside, std::atomic<void *> *capture)
+	{
+		uint8_t *at = start;
+		Put(at, {0x65, 0x48, 0x8b, 0x04, 0x25, 0x60, 0, 0, 0}); // mov rax, gs:[60h]: the PEB
+		Put(at, {0x48, 0x8b, 0x40, 0x20});                      // mov rax, [rax+20h]: process parameters
+		Put(at, {0x48, 0x3b, 0x48, 0x28});                      // cmp rcx, [rax+28h]: StandardOutput
+		Put(at, {0x74, 0x00});                                  // je hooked
+		uint8_t *toHooked1 = at;
+		Put(at, {0x48, 0x3b, 0x48, 0x30}); // cmp rcx, [rax+30h]: StandardError
+		Put(at, {0x74, 0x00});             // je hooked
+		uint8_t *toHooked2 = at;
+		Put(at, {0xff, 0x25}); // jmp [real]: other handles
+		PutRel(at, real);
+
+		Branch8(toHooked1, at);
+		Branch8(toHooked2, at);
+		Put(at, {0x48, 0x89, 0x4c, 0x24, 0x08}); // mov [rsp+8], rcx
+		Put(at, {0x48, 0x89, 0x54, 0x24, 0x10}); // mov [rsp+10h], rdx
+		Put(at, {0x4c, 0x89, 0x44, 0x24, 0x18}); // mov [rsp+18h], r8
+		Put(at, {0x4c, 0x89, 0x4c, 0x24, 0x20}); // mov [rsp+20h], r9
+		Put(at, {0x48, 0x83, 0xec, 0x38});       // sub rsp, 38h
+		const size_t frame = static_cast<size_t>(at - start);
+		Put(at, {0x48, 0x8b, 0x44, 0x24, 0x60}); // mov rax, [rsp+60h]: the fifth argument
+		Put(at, {0x48, 0x89, 0x44, 0x24, 0x20}); // mov [rsp+20h], rax
+		Put(at, {0xff, 0x15});                   // call [real]: rcx to r9 are untouched
+		PutRel(at, real);
+		Put(at, {0x48, 0x89, 0x44, 0x24, 0x28}); // mov [rsp+28h], rax
+		Put(at, {0xf0, 0xff, 0x05});             // lock inc dword [inside]: before reading capture, which Stop clears before waiting
+		PutRel(at, inside);
+		Put(at, {0x48, 0x8b, 0x05}); // mov rax, [capture]
+		PutRel(at, capture);
+		Put(at, {0x48, 0x85, 0xc0}); // test rax, rax
+		Put(at, {0x74, 0x00});       // jz skip
+		uint8_t *toSkip = at;
+		Put(at, {0x48, 0x8b, 0x4c, 0x24, 0x40}); // mov rcx, [rsp+40h]
+		Put(at, {0x48, 0x8b, 0x54, 0x24, 0x48}); // mov rdx, [rsp+48h]
+		Put(at, {0x4c, 0x8b, 0x44, 0x24, 0x50}); // mov r8, [rsp+50h]
+		Put(at, {0x4c, 0x8b, 0x4c, 0x24, 0x58}); // mov r9, [rsp+58h]
+		Put(at, {0x4c, 0x8b, 0x54, 0x24, 0x28}); // mov r10, [rsp+28h]
+		Put(at, {0x4c, 0x89, 0x54, 0x24, 0x20}); // mov [rsp+20h], r10: the result, fifth
+		Put(at, {0xff, 0xd0});                   // call rax
+		Branch8(toSkip, at);
+		Put(at, {0xf0, 0xff, 0x0d}); // lock dec dword [inside]
+		PutRel(at, inside);
+		Put(at, {0x48, 0x8b, 0x44, 0x24, 0x28}); // mov rax, [rsp+28h]
+		Put(at, {0x48, 0x83, 0xc4, 0x38});       // add rsp, 38h
+		Put(at, {0xc3});                         // ret
+		return frame;
+	}
+
+	// Else a stack walk or exception dispatch through a relay fails.
+	void SetUnwind(uint8_t *unwind, size_t frame)
+	{
+		unwind[0] = 1; // version 1, no handler
+		unwind[1] = static_cast<uint8_t>(frame);
+		unwind[2] = 1; // one code
+		unwind[3] = 0; // no frame register
+		unwind[4] = static_cast<uint8_t>(frame);
+		unwind[5] = 0x62; // UWOP_ALLOC_SMALL of 6 * 8 + 8 = 38h
+		unwind[6] = 0;
+		unwind[7] = 0;
+	}
+
+	void SetSlot(void **at, void *expected, void *desired)
+	{
+		MEMORY_BASIC_INFORMATION info;
+		if (!VirtualQuery(at, &info, sizeof(info)) || info.State != MEM_COMMIT)
 		{
-			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			return;
+		}
+		// Another thread may be running code on that page.
+		const bool exec = info.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY);
+		DWORD old;
+		if (!VirtualProtect(at, sizeof(void *), exec ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE, &old))
+		{
+			return;
+		}
+		InterlockedCompareExchangePointer(at, desired, expected);
+		VirtualProtect(at, sizeof(void *), old, &old);
+	}
+
+	void *Relay(int patch)
+	{
+		return g_page + kSlot * patch;
+	}
+
+	void PatchModule(uint8_t *base)
+	{
+		const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+		const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(base + dos->e_lfanew);
+		const IMAGE_DATA_DIRECTORY &dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+		if (!dir.VirtualAddress)
+		{
+			return;
+		}
+		for (auto *import = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR *>(base + dir.VirtualAddress); import->Name; import++)
+		{
+			for (auto **slot = reinterpret_cast<void **>(base + import->FirstThunk); *slot; slot++)
+			{
+				for (int i = 0; i < 3; i++)
+				{
+					if (*slot == g_shared->real[i] && g_slotCount < sizeof(g_slots) / sizeof(g_slots[0]))
+					{
+						SetSlot(slot, g_shared->real[i], Relay(i));
+						if (*slot == Relay(i))
+						{
+							g_slots[g_slotCount++] = {slot, i};
+						}
+					}
+				}
+			}
 		}
 	}
 
+	// Held while scanned, so none unloads under it.
+	void Scan()
+	{
+		std::lock_guard<std::mutex> lock(g_slotMutex);
+		if (!g_running)
+		{
+			return;
+		}
+		HMODULE modules[1024];
+		DWORD needed = 0;
+		if (!K32EnumProcessModules(GetCurrentProcess(), modules, sizeof(modules), &needed))
+		{
+			return;
+		}
+		const size_t count = needed / sizeof(HMODULE) < 1024 ? needed / sizeof(HMODULE) : 1024;
+		for (size_t i = 0; i < count; i++)
+		{
+			HMODULE held;
+			if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(modules[i]), &held))
+			{
+				continue;
+			}
+			PatchModule(reinterpret_cast<uint8_t *>(held));
+			FreeLibrary(held);
+		}
+	}
+
+	int64_t g_lastScan = 0;
+
+	void ScanNow(int64_t now)
+	{
+		if (now - g_lastScan >= 1'000'000'000)
+		{
+			g_lastScan = now;
+			Scan();
+		}
+	}
+} // namespace
+
+namespace stdout_capture
+{
+	bool Start(std::string &error)
+	{
+		const HMODULE kernelbase = GetModuleHandleW(L"kernelbase.dll");
+		void *real[3] = {};
+		for (int i = 0; i < 3; i++)
+		{
+			real[i] = kernelbase ? reinterpret_cast<void *>(GetProcAddress(kernelbase, kPatches[i].name)) : nullptr;
+			if (!real[i])
+			{
+				error = std::string(kPatches[i].name) + " not found in kernelbase.dll";
+				return false;
+			}
+		}
+
+		SYSTEM_INFO system;
+		GetSystemInfo(&system);
+		const size_t page = system.dwPageSize;
+		g_page = static_cast<uint8_t *>(VirtualAlloc(nullptr, 2 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+		if (!g_page)
+		{
+			error = "could not allocate the relays";
+			return false;
+		}
+		g_shared = new (g_page + page) Shared {};
+		size_t frame = 0;
+		for (int i = 0; i < 3; i++)
+		{
+			g_shared->real[i] = real[i];
+			g_shared->capture[i].store(kPatches[i].capture);
+			frame = EmitRelay(g_page + kSlot * i, &g_shared->real[i], &g_shared->inside, &g_shared->capture[i]);
+			g_shared->functions[i].BeginAddress = static_cast<DWORD>(kSlot * i);
+			g_shared->functions[i].EndAddress = static_cast<DWORD>(kSlot * (i + 1));
+			g_shared->functions[i].UnwindData = static_cast<DWORD>(g_shared->unwind - g_page);
+		}
+		SetUnwind(g_shared->unwind, frame);
+		DWORD old;
+		if (!VirtualProtect(g_page, page, PAGE_EXECUTE_READ, &old) || !RtlAddFunctionTable(g_shared->functions, 3, reinterpret_cast<DWORD64>(g_page)))
+		{
+			VirtualFree(g_page, 0, MEM_RELEASE);
+			g_page = nullptr;
+			g_shared = nullptr;
+			error = "could not make the relays executable";
+			return false;
+		}
+		FlushInstructionCache(GetCurrentProcess(), g_page, page);
+		stack_trace::AddCode(g_page, page, g_shared->functions, 3, "cs2logging stdout relay");
+
+		g_running = true;
+		g_slotCount = 0;
+		Scan();
+		g_lastScan = MonotonicNs();
+		return true;
+	}
+
+	void Stop()
+	{
+		{
+			std::lock_guard<std::mutex> lock(g_slotMutex);
+			if (!g_running)
+			{
+				return;
+			}
+			g_running = false;
+			for (size_t i = 0; i < g_slotCount; i++)
+			{
+				// Only in a module still loaded.
+				HMODULE held;
+				if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(g_slots[i].at), &held))
+				{
+					SetSlot(g_slots[i].at, Relay(g_slots[i].patch), g_shared->real[g_slots[i].patch]);
+					FreeLibrary(held);
+				}
+			}
+			g_slotCount = 0;
+		}
+
+		StopCaptures(g_shared->inside, g_shared->capture);
+	}
+} // namespace stdout_capture
+
+#endif
+
+namespace stdout_capture
+{
 	void Drain(std::string &out, std::string &err, size_t &dropped)
 	{
+#ifdef _WIN32
+		// Drain runs every 100 ms on the writer thread.
+		ScanNow(MonotonicNs());
+#endif
 		while (g_lock.load(std::memory_order_relaxed) || g_lock.exchange(true, std::memory_order_acquire))
 		{
-			sched_yield();
+			YieldCpu();
 		}
-		g_owner.store(pthread_self(), std::memory_order_relaxed);
+		g_owner.store(Self(), std::memory_order_relaxed);
 		const int full = g_active;
 		g_active ^= 1;
 		Unlock();
@@ -591,30 +979,25 @@ namespace stdout_capture
 			uint32_t length;
 			std::memcpy(&length, buffer.data + pos + 1, sizeof(length));
 			const char *bytes = buffer.data + pos + 1 + sizeof(length);
-			(fd == STDOUT_FILENO ? out : err).append(bytes, length);
+			std::string &stream = (fd & 3) == 1 ? out : err;
+#ifdef _WIN32
+			if (fd & kWide)
+			{
+				const auto *wide = reinterpret_cast<const wchar_t *>(bytes);
+				const int chars = static_cast<int>(length / sizeof(wchar_t));
+				const int size = WideCharToMultiByte(CP_UTF8, 0, wide, chars, nullptr, 0, nullptr, nullptr);
+				const size_t at = stream.size();
+				stream.resize(at + size);
+				WideCharToMultiByte(CP_UTF8, 0, wide, chars, stream.data() + at, size, nullptr, nullptr);
+			}
+			else
+#endif
+			{
+				stream.append(bytes, length);
+			}
 			pos += 1 + sizeof(length) + length;
 		}
 		buffer.used = 0;
 		dropped = g_dropped.exchange(0, std::memory_order_relaxed);
 	}
 } // namespace stdout_capture
-
-#else
-
-namespace stdout_capture
-{
-	// Load turns capture_stdout off on Windows.
-	bool Start(std::string &)
-	{
-		return false;
-	}
-
-	void Stop() {}
-
-	void Drain(std::string &, std::string &, size_t &dropped)
-	{
-		dropped = 0;
-	}
-} // namespace stdout_capture
-
-#endif

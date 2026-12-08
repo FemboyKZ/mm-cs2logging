@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <string>
 
-// Copies what the process writes to fds 1 and 2 by hooking libc's write and writev. Linux only.
+// Copies what the process writes to stdout and stderr: hooks libc's write and writev, or import slots on Windows.
 namespace stdout_capture
 {
 	bool Start(std::string &error);

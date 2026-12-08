@@ -334,4 +334,387 @@ namespace stack_trace
 	}
 } // namespace stack_trace
 
-#endif // __linux__
+#else
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <winternl.h>
+
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <initializer_list>
+
+namespace stack_trace
+{
+	namespace
+	{
+		constexpr int kMaxFrames = 48;
+		constexpr int kMaxModules = 4096;
+		constexpr uintptr_t kMaxScan = 4096;
+
+		struct Stack
+		{
+			uintptr_t low;
+			uintptr_t high;
+		};
+
+		// One trace at a time: a crash and a hang sample share these.
+		std::atomic_flag g_busy = ATOMIC_FLAG_INIT;
+		CONTEXT g_context;
+		char g_name[128];
+
+		struct Code
+		{
+			uintptr_t start;
+			size_t size;
+			const RUNTIME_FUNCTION *functions;
+			int count;
+			const char *name;
+		};
+
+		Code g_code[8];
+		std::atomic<int> g_codeCount {0};
+
+		// The loader's list without its lock: guarded reads, a bounded walk.
+		bool FindModule(uintptr_t address, uintptr_t &base)
+		{
+			__try
+			{
+				const LIST_ENTRY *head = &NtCurrentTeb()->ProcessEnvironmentBlock->Ldr->InMemoryOrderModuleList;
+				const LIST_ENTRY *link = head->Flink;
+				for (int n = 0; link != head && n < kMaxModules; link = link->Flink, n++)
+				{
+					const auto *entry = CONTAINING_RECORD(link, LDR_DATA_TABLE_ENTRY, InMemoryOrderLinks);
+					const auto start = reinterpret_cast<uintptr_t>(entry->DllBase);
+					if (!start || address < start)
+					{
+						continue;
+					}
+					const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(start);
+					const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(start + dos->e_lfanew);
+					if (address >= start + nt->OptionalHeader.SizeOfImage)
+					{
+						continue;
+					}
+					const UNICODE_STRING &path = entry->FullDllName;
+					const size_t count = path.Length / sizeof(wchar_t);
+					size_t first = 0;
+					for (size_t i = 0; i < count; i++)
+					{
+						if (path.Buffer[i] == L'\\' || path.Buffer[i] == L'/')
+						{
+							first = i + 1;
+						}
+					}
+					size_t length = 0;
+					for (size_t i = first; i < count && length + 1 < sizeof(g_name); i++)
+					{
+						const wchar_t c = path.Buffer[i];
+						g_name[length++] = c >= 0x20 && c < 0x7f ? static_cast<char>(c) : '?';
+					}
+					g_name[length] = '\0';
+					base = start;
+					return true;
+				}
+			}
+			__except (EXCEPTION_EXECUTE_HANDLER)
+			{
+			}
+			return false;
+		}
+
+		const RUNTIME_FUNCTION *Search(uintptr_t base, const RUNTIME_FUNCTION *table, size_t count, uintptr_t address)
+		{
+			__try
+			{
+				const auto rva = static_cast<DWORD>(address - base);
+				size_t low = 0;
+				size_t high = count;
+				while (low < high)
+				{
+					const size_t mid = (low + high) / 2;
+					if (rva < table[mid].BeginAddress)
+					{
+						high = mid;
+					}
+					else if (rva >= table[mid].EndAddress)
+					{
+						low = mid + 1;
+					}
+					else
+					{
+						// Bit 0: the entry points at the one holding its unwind data.
+						const RUNTIME_FUNCTION *entry = &table[mid];
+						return entry->UnwindData & 1 ? reinterpret_cast<const RUNTIME_FUNCTION *>(base + (entry->UnwindData & ~1u)) : entry;
+					}
+				}
+			}
+			__except (EXCEPTION_EXECUTE_HANDLER)
+			{
+			}
+			return nullptr;
+		}
+
+		// RtlLookupFunctionEntry without its locks.
+		const RUNTIME_FUNCTION *FindEntry(uintptr_t base, uintptr_t address)
+		{
+			__try
+			{
+				const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+				const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(base + dos->e_lfanew);
+				const IMAGE_DATA_DIRECTORY &dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+				if (!dir.VirtualAddress)
+				{
+					return nullptr;
+				}
+				return Search(base, reinterpret_cast<const RUNTIME_FUNCTION *>(base + dir.VirtualAddress), dir.Size / sizeof(RUNTIME_FUNCTION),
+							  address);
+			}
+			__except (EXCEPTION_EXECUTE_HANDLER)
+			{
+				return nullptr;
+			}
+		}
+
+		// Sets g_name.
+		bool FindCode(uintptr_t address, uintptr_t &base, const RUNTIME_FUNCTION *&entry)
+		{
+			if (FindModule(address, base))
+			{
+				entry = FindEntry(base, address);
+				return true;
+			}
+			const int count = g_codeCount.load(std::memory_order_acquire);
+			for (int i = 0; i < count; i++)
+			{
+				const Code &code = g_code[i];
+				if (address >= code.start && address < code.start + code.size)
+				{
+					base = code.start;
+					signals::Text name {g_name, sizeof(g_name)};
+					name.Add(code.name);
+					entry = Search(base, code.functions, code.count, address);
+					return true;
+				}
+			}
+			return false;
+		}
+
+		bool Unwind(uintptr_t base, uintptr_t pc, const RUNTIME_FUNCTION *entry, CONTEXT &context)
+		{
+			__try
+			{
+				void *handlerData;
+				DWORD64 establisher;
+				RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, pc, const_cast<RUNTIME_FUNCTION *>(entry), &context, &handlerData, &establisher, nullptr);
+				return true;
+			}
+			__except (EXCEPTION_EXECUTE_HANDLER)
+			{
+				return false;
+			}
+		}
+
+		// Could have entered generated code: an indirect call, or an E8 to a function starting with a jump (an inline hook).
+		bool CallsOut(uintptr_t address)
+		{
+			__try
+			{
+				const auto *p = reinterpret_cast<const unsigned char *>(address);
+				if (p[-5] == 0xE8)
+				{
+					int32_t rel;
+					std::memcpy(&rel, p - 4, sizeof(rel));
+					const auto *target = p + rel;
+					if (target[0] == 0xE9 || (target[0] == 0xFF && target[1] == 0x25))
+					{
+						return true;
+					}
+				}
+				for (int length : {2, 3, 6, 7})
+				{
+					if (p[-length] == 0xFF && (p[-length + 1] & 0x38) == 0x10)
+					{
+						return true;
+					}
+				}
+			}
+			__except (EXCEPTION_EXECUTE_HANDLER)
+			{
+			}
+			return false;
+		}
+
+		// Generated code (KHook's trampolines) has no unwind data: go on from the next return address into a module that fits.
+		bool Resync(CONTEXT &context, const Stack &stack)
+		{
+			const uintptr_t from = context.Rsp & ~uintptr_t(7);
+			for (uintptr_t a = from; a + 8 <= stack.high && a < from + kMaxScan; a += 8)
+			{
+				uintptr_t value = 0;
+				__try
+				{
+					value = *reinterpret_cast<const uintptr_t *>(a);
+				}
+				__except (EXCEPTION_EXECUTE_HANDLER)
+				{
+					return false;
+				}
+				uintptr_t base;
+				const RUNTIME_FUNCTION *entry;
+				if (value && FindCode(value - 1, base, entry) && CallsOut(value))
+				{
+					context.Rip = value;
+					context.Rsp = a + 8;
+					return true;
+				}
+			}
+			return false;
+		}
+
+		Stack Bounds(const void *teb, uintptr_t sp)
+		{
+			Stack stack {};
+			MEMORY_BASIC_INFORMATION info;
+			if (VirtualQuery(reinterpret_cast<void *>(sp), &info, sizeof(info)))
+			{
+				stack.low = reinterpret_cast<uintptr_t>(info.AllocationBase);
+			}
+			__try
+			{
+				stack.high = reinterpret_cast<uintptr_t>(static_cast<const NT_TIB *>(teb)->StackBase);
+			}
+			__except (EXCEPTION_EXECUTE_HANDLER)
+			{
+			}
+			return stack;
+		}
+
+		void Walk(CONTEXT &context, const Stack &stack, signals::Text &out)
+		{
+			bool scanned = false;
+			for (int n = 0; n < kMaxFrames; n++)
+			{
+				const uintptr_t pc = context.Rip;
+				const uintptr_t sp = context.Rsp;
+				// A noreturn call's return address may be past its function.
+				const uintptr_t inside = n ? pc - 1 : pc;
+				uintptr_t base = 0;
+				const RUNTIME_FUNCTION *entry = nullptr;
+				const bool inModule = FindCode(inside, base, entry);
+				out.Add("  #");
+				out.Dec(n);
+				out.Add(" ");
+				if (inModule)
+				{
+					out.Add(g_name);
+					out.Add("+0x");
+					out.Hex(pc - base);
+				}
+				else
+				{
+					out.Add("0x");
+					out.Hex(pc);
+					out.Add(" (not in a module)");
+				}
+				out.Add(scanned ? " (stack scan)\n" : "\n");
+				scanned = false;
+
+				if (entry)
+				{
+					if (!Unwind(base, inside, entry, context))
+					{
+						break;
+					}
+				}
+				else if (inModule || n == 0)
+				{
+					// Leaf function or bad call target: the return address is on top.
+					if (sp < stack.low || sp + 8 > stack.high || (sp & 7) != 0)
+					{
+						break;
+					}
+					context.Rip = *reinterpret_cast<const DWORD64 *>(sp);
+					context.Rsp = sp + 8;
+				}
+				else if (!(scanned = Resync(context, stack)))
+				{
+					break;
+				}
+				if (!context.Rip || context.Rsp <= sp || context.Rsp >= stack.high)
+				{
+					break;
+				}
+			}
+		}
+	} // namespace
+
+	void AddCode(const void *start, size_t size, const void *functions, int count, const char *name)
+	{
+		const int i = g_codeCount.load();
+		if (i < 8)
+		{
+			g_code[i] = {reinterpret_cast<uintptr_t>(start), size, static_cast<const RUNTIME_FUNCTION *>(functions), count, name};
+			g_codeCount.store(i + 1, std::memory_order_release);
+		}
+	}
+
+	void Describe(const void *context, signals::Text &out)
+	{
+		if (g_busy.test_and_set(std::memory_order_acquire))
+		{
+			out.Add("  (no stack trace, another one is being taken)\n");
+			return;
+		}
+		g_context = *static_cast<const CONTEXT *>(context);
+		Walk(g_context, Bounds(NtCurrentTeb(), g_context.Rsp), out);
+		g_busy.clear(std::memory_order_release);
+	}
+
+	Thread ThisThread()
+	{
+		Thread thread;
+		thread.handle = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, GetCurrentThreadId());
+		thread.teb = NtCurrentTeb();
+		return thread;
+	}
+
+	void Close(Thread &thread)
+	{
+		if (thread.handle)
+		{
+			CloseHandle(thread.handle);
+		}
+		thread = {};
+	}
+
+	void Sample(const Thread &thread, signals::Text &out)
+	{
+		if (g_busy.test_and_set(std::memory_order_acquire))
+		{
+			out.Add("  (no stack trace, another one is being taken)\n");
+			return;
+		}
+		if (!thread.handle || SuspendThread(thread.handle) == static_cast<DWORD>(-1))
+		{
+			out.Add("  (could not suspend the thread)\n");
+		}
+		else
+		{
+			g_context.ContextFlags = CONTEXT_FULL;
+			if (GetThreadContext(thread.handle, &g_context))
+			{
+				Walk(g_context, Bounds(thread.teb, g_context.Rsp), out);
+			}
+			else
+			{
+				out.Add("  (could not read the thread's registers)\n");
+			}
+			ResumeThread(thread.handle);
+		}
+		g_busy.clear(std::memory_order_release);
+	}
+} // namespace stack_trace
+
+#endif

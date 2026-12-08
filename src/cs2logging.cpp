@@ -15,10 +15,6 @@
 #include <string>
 #include <system_error>
 
-#ifdef __linux__
-#include <unistd.h>
-#endif
-
 CS2LoggingPlugin g_ThisPlugin;
 PLUGIN_EXPOSE(CS2LoggingPlugin, g_ThisPlugin);
 
@@ -32,22 +28,20 @@ namespace
 	SteamState g_SteamState;
 	CommandLog g_CommandLog;
 
-#ifdef __linux__
 	struct FlushAtExit
 	{
 		~FlushAtExit()
 		{
 			if (g_ConsoleLog)
 			{
-				const int fd = g_ConsoleLog->FlushForSignal();
-				if (fd >= 0)
+				const signals::RawFile file = g_ConsoleLog->FlushForSignal();
+				if (file != signals::kNoFile)
 				{
-					close(fd);
+					signals::CloseRaw(file);
 				}
 			}
 		}
 	} g_flushAtExit;
-#endif
 
 	struct Config
 	{
@@ -157,13 +151,6 @@ bool CS2LoggingPlugin::Load(PluginId id, ISmmAPI *ismm, char *error, size_t maxl
 		MMU_LOG_WARN("cfg/cs2logging/core.cfg does not start with a \"cs2logging\" { } section, using the defaults.\n");
 	}
 
-#ifndef __linux__
-	if (config.captureStdout)
-	{
-		MMU_LOG_INFO("capture_stdout is Linux only, only the engine's console is saved.\n");
-		config.captureStdout = false;
-	}
-#endif
 	g_ConsoleLog = new ConsoleLog;
 	// First, so the first file starts with the Steam state.
 	g_SteamState.Start([](const std::string &summary) { g_ConsoleLog->SetFileHeader(summary); });

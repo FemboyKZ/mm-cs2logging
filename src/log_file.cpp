@@ -13,7 +13,8 @@
 
 #ifdef __linux__
 #include <sys/stat.h>
-#include <unistd.h>
+#else
+#include <io.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -83,21 +84,16 @@ void LogFile::Close()
 {
 	if (m_file)
 	{
-#ifdef __linux__
-		m_fd.store(-1);
-#endif
+		m_raw.store(signals::kNoFile);
 		std::fclose(m_file);
 		m_file = nullptr;
 	}
 }
 
-#ifdef __linux__
-int LogFile::Dup() const
+signals::RawFile LogFile::Dup() const
 {
-	const int fd = m_fd.load();
-	return fd >= 0 ? dup(fd) : -1;
+	return signals::DupRaw(m_raw.load());
 }
-#endif
 
 bool LogFile::DueToEnd() const
 {
@@ -142,7 +138,9 @@ void LogFile::Open()
 	// Each batch is one write; a buffer would keep a failed write's data and save it once writing works again.
 	std::setvbuf(m_file, nullptr, _IONBF, 0);
 #ifdef __linux__
-	m_fd.store(fileno(m_file));
+	m_raw.store(fileno(m_file));
+#else
+	m_raw.store(reinterpret_cast<signals::RawFile>(_get_osfhandle(_fileno(m_file))));
 #endif
 }
 

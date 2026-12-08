@@ -277,11 +277,267 @@ namespace fatal_signals
 
 #else
 
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include "console_log.h"
+#include "signals.h"
+#include "stack_trace.h"
+#include "utils/log.h"
+
+#include <khook.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <thread>
+
+namespace
+{
+	// tier0's export, which all its crash paths call.
+	using MiniDumpHandler = long long (*)(unsigned int code, EXCEPTION_POINTERS *pointers, int, long long, int requested, long long *);
+	using MiniDumpHook = KHook::Function<long long, unsigned int, EXCEPTION_POINTERS *, int, long long, int, long long *>;
+
+	struct Code
+	{
+		DWORD code;
+		const char *name;
+	};
+
+	constexpr Code kCodes[] = {
+		{EXCEPTION_ACCESS_VIOLATION, "EXCEPTION_ACCESS_VIOLATION"},
+		{EXCEPTION_IN_PAGE_ERROR, "EXCEPTION_IN_PAGE_ERROR"},
+		{EXCEPTION_STACK_OVERFLOW, "EXCEPTION_STACK_OVERFLOW"},
+		{EXCEPTION_ILLEGAL_INSTRUCTION, "EXCEPTION_ILLEGAL_INSTRUCTION"},
+		{EXCEPTION_PRIV_INSTRUCTION, "EXCEPTION_PRIV_INSTRUCTION"},
+		{EXCEPTION_INT_DIVIDE_BY_ZERO, "EXCEPTION_INT_DIVIDE_BY_ZERO"},
+		{EXCEPTION_INT_OVERFLOW, "EXCEPTION_INT_OVERFLOW"},
+		{EXCEPTION_BREAKPOINT, "EXCEPTION_BREAKPOINT"},
+		{0xC0000374, "STATUS_HEAP_CORRUPTION"},
+		{0xE06D7363, "C++ exception"},
+	};
+
+	std::atomic<ConsoleLog *> g_log {nullptr};
+	MiniDumpHook *g_hook = nullptr;
+	bool g_consoleHandler = false;
+	DWORD g_mainThread = 0;
+	std::atomic<DWORD> g_reporting {0};
+	char g_report[16384];
+	// tier0 may pass one exception twice.
+	const void *g_lastAddress = nullptr;
+	DWORD g_lastCode = 0;
+	DWORD g_lastThread = 0;
+	// AcceleratorCS2's vectored handler rewrites crash codes to EXCEPTION_BREAKPOINT: kept by one that runs first.
+	void *g_firstSeen = nullptr;
+	thread_local const EXCEPTION_RECORD *t_record = nullptr;
+	thread_local DWORD t_code = 0;
+
+	LONG CALLBACK OnFirstChance(EXCEPTION_POINTERS *pointers)
+	{
+		t_record = pointers->ExceptionRecord;
+		t_code = pointers->ExceptionRecord->ExceptionCode;
+		return EXCEPTION_CONTINUE_SEARCH;
+	}
+
+	const char *Name(DWORD code)
+	{
+		for (const Code &c : kCodes)
+		{
+			if (c.code == code)
+			{
+				return c.name;
+			}
+		}
+		return nullptr;
+	}
+
+	void AddCode(DWORD code, signals::Text &text)
+	{
+		if (const char *name = Name(code))
+		{
+			text.Add(name);
+			return;
+		}
+		text.Add("exception 0x");
+		text.Hex(code);
+	}
+
+	// One report at a time; a second crash, or one inside this report, goes on to the engine's handling.
+	ConsoleLog *Begin()
+	{
+		DWORD idle = 0;
+		if (!g_reporting.compare_exchange_strong(idle, GetCurrentThreadId()))
+		{
+			return nullptr;
+		}
+		// After g_reporting: Stop clears g_log, then waits for it.
+		ConsoleLog *log = g_log.load();
+		if (!log)
+		{
+			g_reporting.store(0);
+		}
+		return log;
+	}
+
+	void Finish(signals::RawFile file, const signals::Text &text)
+	{
+		if (file != signals::kNoFile)
+		{
+			signals::WriteRaw(file, text.data, text.length);
+			signals::CloseRaw(file);
+		}
+		// Past the stdout capture: the panel's console gets it too.
+		const HANDLE error = GetStdHandle(STD_ERROR_HANDLE);
+		if (error && error != INVALID_HANDLE_VALUE)
+		{
+			signals::WriteRaw(error, text.data, text.length);
+		}
+		g_reporting.store(0);
+	}
+
+	void Report(const EXCEPTION_POINTERS &pointers)
+	{
+		const EXCEPTION_RECORD &record = *pointers.ExceptionRecord;
+		const DWORD code = t_record == &record ? t_code : record.ExceptionCode;
+		const DWORD self = GetCurrentThreadId();
+		ConsoleLog *log = Begin();
+		if (!log)
+		{
+			return;
+		}
+		if (record.ExceptionAddress == g_lastAddress && code == g_lastCode && self == g_lastThread)
+		{
+			g_reporting.store(0);
+			return;
+		}
+		g_lastAddress = record.ExceptionAddress;
+		g_lastCode = code;
+		g_lastThread = self;
+
+		// Before Describe: a fault there would end the process unflushed.
+		const signals::RawFile file = log->FlushForSignal();
+
+		signals::Text text {g_report, sizeof(g_report)};
+		text.Add("---- ");
+		AddCode(code, text);
+		if ((code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_IN_PAGE_ERROR) && record.NumberParameters >= 2)
+		{
+			const ULONG_PTR kind = record.ExceptionInformation[0];
+			text.Add(kind == 1 ? " writing" : kind == 8 ? " executing" : " reading");
+			text.Add(" address 0x");
+			text.Hex(record.ExceptionInformation[1]);
+		}
+		text.Add(" in thread ");
+		text.Dec(self);
+		char nameData[64];
+		signals::Text name {nameData, sizeof(nameData)};
+		nameData[0] = '\0';
+		signals::ThreadName(self, name);
+		if (name.length)
+		{
+			text.Add(" \"");
+			text.Add(nameData);
+			text.Add("\"");
+		}
+		text.Add(self == g_mainThread ? " (main thread) ----\n" : " ----\n");
+		stack_trace::Describe(pointers.ContextRecord, text);
+		text.Add("---- end of ");
+		AddCode(code, text);
+		text.Add(" ----\n");
+		Finish(file, text);
+	}
+
+	KHook::Return<long long> OnMiniDump(unsigned int, EXCEPTION_POINTERS *pointers, int, long long, int requested, long long *)
+	{
+		// 1 from InvokeMiniDumpHandler: asserts and fatal errors, which the engine logs itself.
+		if (!requested && pointers && pointers->ExceptionRecord && pointers->ContextRecord)
+		{
+			Report(*pointers);
+		}
+		return {KHook::Action::Ignore, 0};
+	}
+
+	// Runs before tier0's and engine2's handlers.
+	BOOL WINAPI OnConsoleEvent(DWORD type)
+	{
+		ConsoleLog *log = Begin();
+		if (!log)
+		{
+			return FALSE;
+		}
+		const signals::RawFile file = log->FlushForSignal();
+		signals::Text text {g_report, sizeof(g_report)};
+		switch (type)
+		{
+			case CTRL_C_EVENT:
+				text.Add("---- Ctrl+C in the console ----\n");
+				break;
+			case CTRL_BREAK_EVENT:
+				text.Add("---- Ctrl+Break in the console ----\n");
+				break;
+			case CTRL_CLOSE_EVENT:
+				text.Add("---- The console window was closed, the server is being stopped ----\n");
+				break;
+			case CTRL_LOGOFF_EVENT:
+				text.Add("---- A user is logging off ----\n");
+				break;
+			case CTRL_SHUTDOWN_EVENT:
+				text.Add("---- Windows is shutting down, the server is being stopped ----\n");
+				break;
+			default:
+				text.Add("---- Console event ");
+				text.Dec(type);
+				text.Add(" ----\n");
+				break;
+		}
+		Finish(file, text);
+		return FALSE;
+	}
+} // namespace
+
 namespace fatal_signals
 {
-	void Start(ConsoleLog &) {}
+	void Start(ConsoleLog &log)
+	{
+		g_log.store(&log);
+		g_mainThread = GetCurrentThreadId();
+		const HMODULE tier0 = GetModuleHandleW(L"tier0.dll");
+		const auto handler = tier0 ? reinterpret_cast<MiniDumpHandler>(GetProcAddress(tier0, "MiniDumpExceptionHandler")) : nullptr;
+		if (handler)
+		{
+			g_hook = new MiniDumpHook(handler, &OnMiniDump, nullptr);
+		}
+		g_firstSeen = AddVectoredExceptionHandler(1, &OnFirstChance);
+		g_consoleHandler = SetConsoleCtrlHandler(&OnConsoleEvent, TRUE) != 0;
+		if (handler)
+		{
+			MMU_LOG_INFO("Crashes and console stop events are logged.\n");
+		}
+		else
+		{
+			MMU_LOG_WARN("tier0's MiniDumpExceptionHandler not found, crashes are not logged.\n");
+		}
+	}
 
-	void Stop() {}
+	void Stop()
+	{
+		if (g_consoleHandler)
+		{
+			SetConsoleCtrlHandler(&OnConsoleEvent, FALSE);
+			g_consoleHandler = false;
+		}
+		delete g_hook;
+		if (g_firstSeen)
+		{
+			RemoveVectoredExceptionHandler(g_firstSeen);
+			g_firstSeen = nullptr;
+		}
+		g_hook = nullptr;
+		g_log.store(nullptr);
+		for (int i = 0; i < 200 && g_reporting.load() != 0; i++)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
+	}
 } // namespace fatal_signals
 
-#endif // __linux__
+#endif
