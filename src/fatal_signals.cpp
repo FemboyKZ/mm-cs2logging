@@ -7,9 +7,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <iterator>
 #include <thread>
 
 #ifdef __linux__
+#include <cerrno>
 #include <csignal>
 #include <cstddef>
 #include <cstring>
@@ -107,6 +109,8 @@ namespace
 	struct sigaction g_previous[NSIG];
 	char g_altStack[65536];
 	bool g_altStackOurs = false;
+	// tier0 installs its dispatcher without SA_ONSTACK, so a stack overflow ends the process before any callback.
+	bool g_tier0OnStack = false;
 
 	const Watched *Find(int sig)
 	{
@@ -177,25 +181,38 @@ namespace
 		Finish(file, text);
 	}
 
+	// The interrupted code may be between a failed call and reading errno.
+	void ReportKeepingErrno(int sig, siginfo_t *info, void *ucontext)
+	{
+		const int savedErrno = errno;
+		Report(sig, info, ucontext);
+		errno = savedErrno;
+	}
+
 	bool OnTier0Signal(int sig, siginfo_t *info, void *ucontext, void *)
 	{
-		Report(sig, info, ucontext);
+		ReportKeepingErrno(sig, info, ucontext);
 		return false;
 	}
 
 	void OnSignal(int sig, siginfo_t *info, void *ucontext)
 	{
 		const struct sigaction &previous = g_previous[sig];
-		if (!(previous.sa_flags & SA_SIGINFO) && previous.sa_handler == SIG_IGN)
+		const bool plain = !(previous.sa_flags & SA_SIGINFO);
+		// The kernel ignores a sent signal, but ends the process on a fault even when ignored.
+		const bool fault = info->si_code > 0 && Find(sig)->crash;
+		if (plain && previous.sa_handler == SIG_IGN && !fault)
 		{
 			return;
 		}
-		Report(sig, info, ucontext);
+		ReportKeepingErrno(sig, info, ucontext);
 
-		if (!(previous.sa_flags & SA_SIGINFO) && previous.sa_handler == SIG_DFL)
+		if (plain && (previous.sa_handler == SIG_DFL || previous.sa_handler == SIG_IGN))
 		{
 			// Blocked until this handler returns, then the default action ends the process.
-			sigaction(sig, &previous, nullptr);
+			struct sigaction defaultAction {};
+			defaultAction.sa_handler = SIG_DFL;
+			sigaction(sig, &defaultAction, nullptr);
 			raise(sig);
 			return;
 		}
@@ -319,8 +336,14 @@ namespace fatal_signals
 
 			g_own[w.sig] = signals::Install(w.sig, &OnSignal, &g_previous[w.sig]);
 		}
+		struct sigaction segv;
+		if (g_viaTier0[SIGSEGV] && sigaction(SIGSEGV, nullptr, &segv) == 0 && !(segv.sa_flags & SA_ONSTACK))
+		{
+			segv.sa_flags |= SA_ONSTACK;
+			g_tier0OnStack = sigaction(SIGSEGV, &segv, nullptr) == 0;
+		}
 		MMU_LOG_INFO("Crashes and stop signals are logged, %d of %d signals through tier0's handlers.\n", viaTier0,
-					 static_cast<int>(sizeof(kSignals) / sizeof(kSignals[0])));
+					 static_cast<int>(std::size(kSignals)));
 		g_watchStop.store(false);
 		signals::StopSignalsBlocked blocked;
 		g_watch = new std::thread(&Watch);
@@ -335,6 +358,13 @@ namespace fatal_signals
 			delete g_watch;
 			g_watch = nullptr;
 		}
+		struct sigaction segv;
+		if (g_tier0OnStack && sigaction(SIGSEGV, nullptr, &segv) == 0 && InTier0(segv))
+		{
+			segv.sa_flags &= ~SA_ONSTACK;
+			sigaction(SIGSEGV, &segv, nullptr);
+		}
+		g_tier0OnStack = false;
 		for (const Watched &w : kSignals)
 		{
 			if (g_viaTier0[w.sig])
@@ -346,8 +376,13 @@ namespace fatal_signals
 			{
 				if (!signals::Restore(w.sig, &OnSignal, g_previous[w.sig]))
 				{
-					// Someone chained onto this handler: it stays, and would run unloaded code.
-					MMU_LOG_WARN("The %s handler was replaced and can't be removed, the server may crash on %s.\n", w.name, w.name);
+					// The replacement may chain to it: keep this module mapped past dlclose.
+					Dl_info info;
+					if (dladdr(reinterpret_cast<void *>(&OnSignal), &info) && info.dli_fname)
+					{
+						dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE);
+					}
+					MMU_LOG_WARN("The %s handler was replaced and can't be removed, cs2logging stays in memory.\n", w.name);
 				}
 				g_own[w.sig] = false;
 			}

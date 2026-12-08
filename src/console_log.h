@@ -72,6 +72,7 @@ private:
 	size_t m_droppedBytes = 0;
 	bool m_atLineStart = true;
 	bool m_stop = false;
+	// A changed header line, until the writer takes it.
 	std::string m_fileHeader;
 	std::string m_tier0Line;
 	std::vector<std::string> m_tier0Lines;
@@ -83,8 +84,15 @@ private:
 	LogFile m_file;
 	Stream m_streams[2] = {{"stdout", {}, {}}, {"stderr", {}, {}}};
 	std::deque<Held> m_held;
-	// By hash: a collision drops one stdout line.
-	std::unordered_map<size_t, std::deque<Clock::time_point>> m_seen;
+
+	// Copies by line hash, timed in m_seenOrder. A collision drops one stdout line.
+	struct Seen
+	{
+		uint32_t unmatched = 0;
+		uint32_t matched = 0;
+	};
+
+	std::unordered_map<size_t, Seen> m_seen;
 	std::deque<std::pair<Clock::time_point, size_t>> m_seenOrder;
 };
 

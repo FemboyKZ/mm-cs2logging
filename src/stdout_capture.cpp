@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
+#include <iterator>
 #include <new>
 #include <thread>
 
@@ -810,7 +811,7 @@ namespace
 		{
 			for (int i = 0; i < 3; i++)
 			{
-				if (*slot == g_shared->real[i] && g_slotCount < sizeof(g_slots) / sizeof(g_slots[0]))
+				if (*slot == g_shared->real[i] && g_slotCount < std::size(g_slots))
 				{
 					SetSlot(slot, g_shared->real[i], Relay(i));
 					if (*slot == Relay(i))
@@ -867,7 +868,7 @@ namespace
 		{
 			return;
 		}
-		if (g_slotCount == sizeof(g_slots) / sizeof(g_slots[0]))
+		if (g_slotCount == std::size(g_slots))
 		{
 			PruneSlots();
 		}
@@ -994,11 +995,12 @@ namespace stdout_capture
 		// Drain runs every 100 ms on the writer thread.
 		ScanNow(MonotonicNs());
 #endif
-		while (g_lock.load(std::memory_order_relaxed) || g_lock.exchange(true, std::memory_order_acquire))
+		// The holder may be a signal handler waiting for this thread.
+		if (!TryLock())
 		{
-			YieldCpu();
+			dropped = 0;
+			return;
 		}
-		g_owner.store(Self(), std::memory_order_relaxed);
 		const int full = g_active;
 		g_active ^= 1;
 		Unlock();

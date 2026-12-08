@@ -10,7 +10,6 @@
 
 #include <cstring>
 #include <ctime>
-#include <string_view>
 
 namespace fs = std::filesystem;
 
@@ -23,6 +22,8 @@ namespace
 	constexpr size_t kSeenMax = 50000;
 	constexpr auto kPartial = std::chrono::seconds(2);
 	constexpr size_t kMaxPending = 32 << 20;
+	// tier0 cuts longer messages here, newline included.
+	constexpr size_t kTier0Cut = 2047;
 
 	std::string HeaderLine(const std::string &header)
 	{
@@ -40,6 +41,12 @@ namespace
 		return out;
 	}
 
+	// File only: on the console it would repeat every batch while saving lags.
+	void AddNote(std::string &batch, std::chrono::system_clock::time_point time, const std::string &text)
+	{
+		batch += Timestamp(time) + "[" + mmu::log::Tag() + "] [WARN] " + text;
+	}
+
 	const char *SeverityTag(LoggingSeverity_t severity)
 	{
 		switch (severity)
@@ -53,11 +60,6 @@ namespace
 			default:
 				return "";
 		}
-	}
-
-	size_t Hash(const std::string &line)
-	{
-		return std::hash<std::string_view>()(line);
 	}
 } // namespace
 
@@ -99,7 +101,6 @@ void ConsoleLog::Start(const fs::path &dir, int retentionDays, uint64_t maxBytes
 	{
 		Locked locked(*this);
 		m_pending.insert(0, head);
-		m_stop = false;
 	}
 
 	// After the listener, so every tier0 line the engine also prints to stdout has its match.
@@ -197,11 +198,19 @@ void ConsoleLog::Log(const LoggingContext_t *pContext, const tchar *pMessage)
 						&& std::strncmp(pMessage + 1 + channelLength, "] ", 2) == 0;
 	// Outside the lock: localtime locks too.
 	const std::string stamp = Timestamp(std::chrono::system_clock::now());
+	const size_t length = std::strlen(pMessage);
 
 	Locked locked(*this);
 	if (m_pending.size() >= kMaxPending)
 	{
-		m_droppedBytes += std::strlen(pMessage);
+		// The next message starts a new line.
+		if (!m_atLineStart)
+		{
+			m_pending += '\n';
+			m_atLineStart = true;
+			m_tier0Line.clear();
+		}
+		m_droppedBytes += length;
 		return;
 	}
 	for (const char *p = pMessage; *p;)
@@ -238,13 +247,25 @@ void ConsoleLog::Log(const LoggingContext_t *pContext, const tchar *pMessage)
 		}
 		p = end;
 	}
+	// Cut by tier0: the next message would run on in this line.
+	if (length == kTier0Cut && !m_atLineStart)
+	{
+		m_pending += '\n';
+		m_atLineStart = true;
+		if (m_collectTier0Lines)
+		{
+			m_tier0Lines.push_back(std::move(m_tier0Line));
+			m_tier0Line.clear();
+		}
+	}
 	m_wake.notify_one();
 }
 
 void ConsoleLog::SetFileHeader(const std::string &line)
 {
+	std::string header = HeaderLine(line);
 	Locked locked(*this);
-	m_fileHeader = line;
+	m_fileHeader.swap(header);
 }
 
 bool ConsoleLog::FlushAsked() const
@@ -272,7 +293,12 @@ void ConsoleLog::WriterLoop()
 			dropped = m_droppedBytes;
 			m_droppedBytes = 0;
 			tier0Lines.swap(m_tier0Lines);
-			header = HeaderLine(m_fileHeader);
+			// Swapped, not copied: nothing is allocated under the lock.
+			if (!m_fileHeader.empty())
+			{
+				header.swap(m_fileHeader);
+				m_fileHeader.clear();
+			}
 			stop = m_stop;
 			flush = FlushAsked();
 			flushWanted = m_flushWanted.load();
@@ -285,8 +311,8 @@ void ConsoleLog::WriterLoop()
 		tier0Lines.clear();
 		if (dropped)
 		{
-			batch += Timestamp(std::chrono::system_clock::now()) + "[CS2Logging] " + std::to_string(dropped)
-					 + " bytes of console output could not be saved, saving fell behind\n";
+			AddNote(batch, std::chrono::system_clock::now(),
+					std::to_string(dropped) + " bytes of console output could not be saved, saving fell behind.\n");
 		}
 
 		if (!batch.empty())
@@ -314,8 +340,8 @@ void ConsoleLog::CollectStdout(std::vector<std::string> &tier0Lines, bool final,
 	const Clock::time_point now = Clock::now();
 	for (const std::string &line : tier0Lines)
 	{
-		const size_t hash = Hash(line);
-		m_seen[hash].push_back(now);
+		const size_t hash = std::hash<std::string>()(line);
+		m_seen[hash].unmatched++;
 		m_seenOrder.emplace_back(now, hash);
 	}
 
@@ -337,14 +363,11 @@ void ConsoleLog::CollectStdout(std::vector<std::string> &tier0Lines, bool final,
 	while (!m_held.empty() && (final || now - m_held.front().time >= kHold))
 	{
 		Held &held = m_held.front();
-		auto seen = m_seen.find(Hash(held.text));
-		if (seen != m_seen.end())
+		auto seen = m_seen.find(std::hash<std::string>()(held.text));
+		if (seen != m_seen.end() && seen->second.unmatched)
 		{
-			seen->second.pop_front();
-			if (seen->second.empty())
-			{
-				m_seen.erase(seen);
-			}
+			seen->second.unmatched--;
+			seen->second.matched++;
 		}
 		else
 		{
@@ -360,20 +383,18 @@ void ConsoleLog::CollectStdout(std::vector<std::string> &tier0Lines, bool final,
 
 	if (dropped)
 	{
-		batch += Timestamp(stamp) + "[CS2Logging] " + std::to_string(dropped) + " bytes written to stdout/stderr could not be saved\n";
+		AddNote(batch, stamp, std::to_string(dropped) + " bytes written to stdout/stderr could not be saved.\n");
 	}
 
-	// A copy already matched leaves its time behind in m_seenOrder, so only the front time of its line is removed.
+	// A match takes the oldest copy, so an expiring time is a matched copy's while there is one.
 	while (!m_seenOrder.empty() && (now - m_seenOrder.front().first > kSeen || m_seenOrder.size() > kSeenMax))
 	{
-		auto seen = m_seen.find(m_seenOrder.front().second);
-		if (seen != m_seen.end() && seen->second.front() == m_seenOrder.front().first)
+		const auto seen = m_seen.find(m_seenOrder.front().second);
+		Seen &copies = seen->second;
+		(copies.matched ? copies.matched : copies.unmatched)--;
+		if (!copies.matched && !copies.unmatched)
 		{
-			seen->second.pop_front();
-			if (seen->second.empty())
-			{
-				m_seen.erase(seen);
-			}
+			m_seen.erase(seen);
 		}
 		m_seenOrder.pop_front();
 	}

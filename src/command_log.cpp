@@ -23,7 +23,8 @@ namespace
 	};
 
 	std::mutex g_rateMutex;
-	std::unordered_map<std::string, Rate> g_rates;
+	// By name address. Never destroyed: exit() without Unload leaves the callback installed.
+	auto &g_rates = *new std::unordered_map<const char *, Rate>;
 
 	bool WithinRate(const char *name)
 	{
@@ -36,7 +37,8 @@ namespace
 			Rate &rate = g_rates[name];
 			if (now - rate.windowStart >= std::chrono::seconds(1))
 			{
-				if (rate.muted && rate.count <= kMaxChangesPerSecond)
+				// Or a whole second passed without a change.
+				if (rate.muted && (rate.count <= kMaxChangesPerSecond || now - rate.windowStart >= std::chrono::seconds(2)))
 				{
 					rate.muted = false;
 					unmutedAfter = rate.skipped;
@@ -105,6 +107,7 @@ void CommandLog::Stop()
 	}
 	m_commands = Commands::Off;
 	m_cvar = nullptr;
+	m_engine = nullptr;
 }
 
 // Before the command runs, so a quit or a crash it causes comes after it in the file.

@@ -10,6 +10,7 @@
 #include <string>
 
 #ifdef __linux__
+#include <cerrno>
 #include <csignal>
 #include <pthread.h>
 #endif
@@ -36,10 +37,13 @@ namespace
 		{
 			return;
 		}
+		// The main thread may be between a failed call and reading errno.
+		const int savedErrno = errno;
 		signals::Text text {g_sample, sizeof(g_sample)};
 		stack_trace::Describe(ucontext, text);
 		g_sampleLength = text.length;
 		g_sampleState.store(2);
+		errno = savedErrno;
 	}
 
 	// A real-time signal nobody handles: tier0 and the engine use the classic ones.
@@ -111,9 +115,6 @@ namespace
 void HangWatch::Start(int seconds)
 {
 	m_seconds = seconds;
-	m_stop = false;
-	m_lastFrame.store(0);
-	m_lastStall.store(0);
 #ifdef __linux__
 	g_mainThread = pthread_self();
 	InstallSampler();
@@ -185,7 +186,20 @@ void HangWatch::Loop()
 			continue;
 		}
 		stuck = true;
-		const std::string where = SampleMainThread();
-		MMU_LOG_WARN("The main thread has not run a frame for %lld s, it is at:\n%s", (NowMs() - last) / 1000, where.c_str());
+		const std::string text =
+			"The main thread has not run a frame for " + std::to_string((NowMs() - last) / 1000) + " s, it is at:\n" + SampleMainThread();
+		// tier0 cuts a message at 2047 bytes, newline included.
+		constexpr size_t kPart = 1900;
+		for (size_t from = 0; from < text.size();)
+		{
+			size_t to = text.size();
+			if (to - from > kPart)
+			{
+				const size_t newline = text.rfind('\n', from + kPart - 1);
+				to = newline != std::string::npos && newline >= from ? newline + 1 : from + kPart;
+			}
+			MMU_LOG_WARN("%.*s", static_cast<int>(to - from), text.data() + from);
+			from = to;
+		}
 	}
 }

@@ -61,12 +61,7 @@ namespace secrets
 			return false;
 		}
 
-		bool Equals(const char *name, size_t length, const char *word)
-		{
-			return std::strlen(word) == length && std::memcmp(name, word, length) == 0;
-		}
-
-		// Cvar names ignore case.
+		// Command, cvar and launch parameter names ignore case.
 		bool EqualsLoosely(const char *name, size_t length, const char *word)
 		{
 			size_t i = 0;
@@ -103,7 +98,8 @@ namespace secrets
 				}
 			}
 			// dathost_game_server_id is DatHost's own launch parameter, not a cvar.
-			return Equals(name, length, "sv_setsteamaccount") || Equals(name, length, "dathost_game_server_id") || IsAdded(name, length);
+			return EqualsLoosely(name, length, "sv_setsteamaccount") || EqualsLoosely(name, length, "dathost_game_server_id")
+				   || IsAdded(name, length);
 		}
 
 		// The value after a secret -name or +name: the next word, or a quoted string, unless it is the next parameter.
@@ -235,10 +231,15 @@ namespace secrets
 				{
 					const size_t value = pos + 3;
 					const size_t newline = Find(text, size, value, '\n');
-					size_t end = value;
-					while (end < newline && !(text[end] == ' ' && end + 1 < size && text[end + 1] == '('))
+					// The last " (" on the line: the value may hold one too.
+					size_t end = newline;
+					for (size_t at = newline; at >= value + 2; at--)
 					{
-						end++;
+						if (text[at - 2] == ' ' && text[at - 1] == '(')
+						{
+							end = at - 2;
+							break;
+						}
 					}
 					hide(value, end);
 					pos = end;

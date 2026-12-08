@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
+#include <iterator>
 
 #ifdef __linux__
 #include <fcntl.h>
@@ -193,7 +194,7 @@ namespace stack_trace
 			{
 				g_fpMapping = {start, end};
 			}
-			if (exec && g_moduleCount < static_cast<int>(sizeof(g_modules) / sizeof(g_modules[0])))
+			if (exec && g_moduleCount < static_cast<int>(std::size(g_modules)))
 			{
 				const uintptr_t moduleBase = *path && std::strcmp(path, g_basePath) == 0 ? base : start - offset;
 				const size_t name = AddName(path);

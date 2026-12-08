@@ -3,6 +3,7 @@
 #include <cstring>
 
 #ifdef __linux__
+#include <cerrno>
 #include <fcntl.h>
 #include <initializer_list>
 #include <pthread.h>
@@ -64,7 +65,20 @@ namespace signals
 
 	void WriteRaw(RawFile file, const char *data, size_t size)
 	{
-		(void)!syscall(SYS_write, file, data, size);
+		while (size)
+		{
+			const long n = syscall(SYS_write, file, data, size);
+			if (n < 0 && errno == EINTR)
+			{
+				continue;
+			}
+			if (n <= 0)
+			{
+				return;
+			}
+			data += n;
+			size -= static_cast<size_t>(n);
+		}
 	}
 
 	void CloseRaw(RawFile file)

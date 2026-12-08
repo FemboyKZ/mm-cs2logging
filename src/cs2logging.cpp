@@ -12,6 +12,7 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <iterator>
 #include <string>
 #include <system_error>
 
@@ -97,7 +98,7 @@ namespace
 		{
 			// In CommandLog::Commands' order.
 			constexpr const char *kNames[] = {"off", "server", "all"};
-			for (int i = 0; i < 3; i++)
+			for (size_t i = 0; i < std::size(kNames); i++)
 			{
 				if (value == kNames[i])
 				{
@@ -132,7 +133,7 @@ bool CS2LoggingPlugin::Load(PluginId id, ISmmAPI *ismm, char *error, size_t maxl
 {
 	PLUGIN_SAVEVARS();
 
-	mmu::log::Init("CS2Logging", "", false);
+	mmu::log::Init(PLUGIN_LOGTAG, "", false);
 
 	const std::filesystem::path base = g_SMAPI->GetBaseDir();
 	Config config;

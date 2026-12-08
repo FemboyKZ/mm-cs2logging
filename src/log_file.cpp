@@ -13,7 +13,9 @@
 #include <vector>
 
 #ifdef __linux__
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #else
 #include <io.h>
 #endif
@@ -137,6 +139,19 @@ void LogFile::Open()
 			break;
 		}
 	}
+#ifdef __linux__
+	// On fd 1 or 2 (stdout/stderr closed) the stdout capture would copy every write back in.
+	if (m_file && fileno(m_file) <= STDERR_FILENO)
+	{
+		const int moved = fcntl(fileno(m_file), F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+		std::fclose(m_file);
+		m_file = moved >= 0 ? fdopen(moved, "wb") : nullptr;
+		if (!m_file && moved >= 0)
+		{
+			close(moved);
+		}
+	}
+#endif
 	if (!m_file)
 	{
 		return;
