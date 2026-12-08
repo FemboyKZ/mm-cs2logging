@@ -4,6 +4,7 @@
 
 #ifdef __linux__
 #include <cerrno>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <initializer_list>
 #include <pthread.h>
@@ -96,6 +97,11 @@ namespace signals
 		return !thread.joinable();
 	}
 
+	unsigned long CurrentThread()
+	{
+		return static_cast<unsigned long>(syscall(SYS_gettid));
+	}
+
 	void ProcessName(int pid, Text &out)
 	{
 		char pathData[40];
@@ -140,6 +146,23 @@ namespace signals
 		return true;
 	}
 
+	void BlockFileSizeSignal()
+	{
+		sigset_t xfsz;
+		sigemptyset(&xfsz);
+		sigaddset(&xfsz, SIGXFSZ);
+		pthread_sigmask(SIG_BLOCK, &xfsz, nullptr);
+	}
+
+	void KeepLoaded()
+	{
+		Dl_info info;
+		if (dladdr(reinterpret_cast<void *>(&KeepLoaded), &info) && info.dli_fname)
+		{
+			dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE);
+		}
+	}
+
 	StopSignalsBlocked::StopSignalsBlocked()
 	{
 		sigset_t stop;
@@ -178,8 +201,17 @@ namespace signals
 
 	void WriteRaw(RawFile file, const char *data, size_t size)
 	{
-		DWORD written;
-		(g_writeFile ? g_writeFile : &WriteFile)(file, data, static_cast<DWORD>(size), &written, nullptr);
+		const auto write = g_writeFile ? g_writeFile : &WriteFile;
+		while (size)
+		{
+			DWORD written = 0;
+			if (!write(file, data, static_cast<DWORD>(size), &written, nullptr) || written == 0)
+			{
+				return;
+			}
+			data += written;
+			size -= written;
+		}
 	}
 
 	void CloseRaw(RawFile file)
@@ -207,14 +239,24 @@ namespace signals
 		return !thread.joinable() || WaitForSingleObject(thread.native_handle(), 0) == WAIT_OBJECT_0;
 	}
 
+	unsigned long CurrentThread()
+	{
+		return GetCurrentThreadId();
+	}
+
 	void ThreadName(unsigned long threadId, Text &out)
 	{
-		HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, threadId);
-		if (!thread || !g_queryThread)
+		if (!g_queryThread)
 		{
 			return;
 		}
-		alignas(8) char buffer[sizeof(UNICODE_STRING) + 128];
+		HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, threadId);
+		if (!thread)
+		{
+			return;
+		}
+		// A longer name fails the query whole.
+		alignas(8) char buffer[sizeof(UNICODE_STRING) + 1024];
 		ULONG size = 0;
 		const NTSTATUS status = g_queryThread(thread, kThreadNameInformation, buffer, sizeof(buffer), &size);
 		CloseHandle(thread);

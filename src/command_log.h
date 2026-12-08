@@ -7,7 +7,7 @@
 class IVEngineServer2;
 
 // Logs console commands and cvar changes. Server console, rcon, cfg files and plugins all look the same here.
-// Also hands secrets the protected cvars: tier0 prints their values.
+// Also tells secrets which cvars are protected, since tier0 prints their values.
 class CommandLog : public IConVarListener
 {
 public:

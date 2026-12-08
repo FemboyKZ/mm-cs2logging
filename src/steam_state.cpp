@@ -196,7 +196,7 @@ void SteamState::Stop()
 	}
 }
 
-void SteamState::OnConnected(SteamServersConnected_t *pParam)
+void SteamState::OnConnected(SteamServersConnected_t *)
 {
 	ISteamGameServer *server = SteamGameServer();
 	const std::string identity = server ? Identity(server) : "no game server interface";

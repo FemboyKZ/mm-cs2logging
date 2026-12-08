@@ -16,7 +16,7 @@
 #include <cstddef>
 #include <cstring>
 #include <dlfcn.h>
-#include <sys/syscall.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #else
 #define WIN32_LEAN_AND_MEAN
@@ -83,12 +83,15 @@ namespace
 		int sig;
 		const char *name;
 		bool crash;
+		// tier0 has an entry for it: for any other its dispatcher calls the callbacks forever.
+		bool tier0;
 	};
 
 	constexpr Watched kSignals[] = {
-		{SIGSEGV, "SIGSEGV", true}, {SIGBUS, "SIGBUS", true},  {SIGILL, "SIGILL", true},    {SIGFPE, "SIGFPE", true},
-		{SIGABRT, "SIGABRT", true}, {SIGSYS, "SIGSYS", true},  {SIGTRAP, "SIGTRAP", true},  {SIGTERM, "SIGTERM", false},
-		{SIGINT, "SIGINT", false},  {SIGHUP, "SIGHUP", false}, {SIGQUIT, "SIGQUIT", false},
+		{SIGSEGV, "SIGSEGV", true, true},  {SIGBUS, "SIGBUS", true, true},    {SIGILL, "SIGILL", true, true},   {SIGFPE, "SIGFPE", true, true},
+		{SIGABRT, "SIGABRT", true, true},  {SIGSYS, "SIGSYS", true, true},    {SIGTRAP, "SIGTRAP", true, true}, {SIGXFSZ, "SIGXFSZ", true, false},
+		{SIGXCPU, "SIGXCPU", true, false}, {SIGTERM, "SIGTERM", false, true}, {SIGINT, "SIGINT", false, true},  {SIGHUP, "SIGHUP", false, true},
+		{SIGQUIT, "SIGQUIT", false, true},
 	};
 
 	// tier0 runs every callback registered for a signal, then its own action.
@@ -106,9 +109,13 @@ namespace
 	RegisterFn g_register = nullptr;
 	bool g_viaTier0[NSIG];
 	bool g_own[NSIG];
+	// Replaced at a Stop by a handler that may chain to ours, which stays as it is for a later Start.
+	bool g_pinned[NSIG];
 	struct sigaction g_previous[NSIG];
-	char g_altStack[65536];
-	bool g_altStackOurs = false;
+	constexpr size_t kAltStack = 65536;
+	// A guard page, then the stack.
+	void *g_altStack = nullptr;
+	size_t g_altStackMapped = 0;
 	// tier0 installs its dispatcher without SA_ONSTACK, so a stack overflow ends the process before any callback.
 	bool g_tier0OnStack = false;
 
@@ -127,8 +134,8 @@ namespace
 	void Report(int sig, siginfo_t *info, void *ucontext)
 	{
 		const Watched *w = Find(sig);
-		const long tid = syscall(SYS_gettid);
-		ConsoleLog *log = w ? Begin(static_cast<unsigned long>(tid)) : nullptr;
+		const unsigned long tid = signals::CurrentThread();
+		ConsoleLog *log = w ? Begin(tid) : nullptr;
 		if (!log)
 		{
 			return;
@@ -151,7 +158,7 @@ namespace
 			text.Dec(tid);
 			text.Add(" \"");
 			signals::ProcessName(static_cast<int>(tid), text);
-			text.Add(tid == getpid() ? "\" (main thread) ----\n" : "\" ----\n");
+			text.Add(tid == static_cast<unsigned long>(getpid()) ? "\" (main thread) ----\n" : "\" ----\n");
 			// From another process, a message here is left from an earlier, caught abort.
 			const AbortMsg *abortMsg = g_abortMsg ? *g_abortMsg : nullptr;
 			if (sig == SIGABRT && info->si_pid == getpid() && abortMsg && abortMsg->size > sizeof(AbortMsg)
@@ -269,7 +276,7 @@ namespace
 		for (const Watched &w : kSignals)
 		{
 			struct sigaction current;
-			if (!w.crash || !(g_viaTier0[w.sig] || g_own[w.sig]) || sigaction(w.sig, nullptr, &current) != 0)
+			if (!w.crash || !(g_viaTier0[w.sig] || g_own[w.sig] || g_pinned[w.sig]) || sigaction(w.sig, nullptr, &current) != 0)
 			{
 				continue;
 			}
@@ -311,17 +318,43 @@ namespace fatal_signals
 		stack_t current;
 		if (sigaltstack(nullptr, &current) == 0 && (current.ss_flags & SS_DISABLE))
 		{
-			stack_t ours {};
-			ours.ss_sp = g_altStack;
-			ours.ss_size = sizeof(g_altStack);
-			g_altStackOurs = sigaltstack(&ours, nullptr) == 0;
+			// A handler that overruns the stack faults on the guard instead of writing over what lies below.
+			const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+			void *map = mmap(nullptr, page + kAltStack, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+			if (map != MAP_FAILED)
+			{
+				mprotect(map, page, PROT_NONE);
+				stack_t ours {};
+				ours.ss_sp = static_cast<char *>(map) + page;
+				ours.ss_size = kAltStack;
+				if (sigaltstack(&ours, nullptr) == 0)
+				{
+					g_altStack = map;
+					g_altStackMapped = page + kAltStack;
+				}
+				else
+				{
+					munmap(map, page + kAltStack);
+				}
+			}
 		}
 
 		int viaTier0 = 0;
 		for (const Watched &w : kSignals)
 		{
+			if (g_pinned[w.sig])
+			{
+				// Another of ours under a replacement that chains to the first would loop.
+				struct sigaction current;
+				if (sigaction(w.sig, nullptr, &current) == 0 && (current.sa_flags & SA_SIGINFO) && current.sa_sigaction == &OnSignal)
+				{
+					g_own[w.sig] = true;
+					g_pinned[w.sig] = false;
+				}
+				continue;
+			}
 			// tier0 hands registered callbacks only the signals its dispatcher is installed for.
-			if (g_register)
+			if (g_register && w.tier0)
 			{
 				g_register(w.sig, &OnTier0Signal, false);
 				struct sigaction current;
@@ -376,23 +409,26 @@ namespace fatal_signals
 			{
 				if (!signals::Restore(w.sig, &OnSignal, g_previous[w.sig]))
 				{
-					// The replacement may chain to it: keep this module mapped past dlclose.
-					Dl_info info;
-					if (dladdr(reinterpret_cast<void *>(&OnSignal), &info) && info.dli_fname)
-					{
-						dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE);
-					}
+					signals::KeepLoaded();
 					MMU_LOG_WARN("The %s handler was replaced and can't be removed, cs2logging stays in memory.\n", w.name);
+					g_pinned[w.sig] = true;
 				}
 				g_own[w.sig] = false;
 			}
 		}
-		if (g_altStackOurs)
+		if (g_altStack)
 		{
-			stack_t off {};
-			off.ss_flags = SS_DISABLE;
-			sigaltstack(&off, nullptr);
-			g_altStackOurs = false;
+			// Only if still ours.
+			stack_t current;
+			if (sigaltstack(nullptr, &current) == 0 && !(current.ss_flags & SS_DISABLE)
+				&& current.ss_sp == static_cast<char *>(g_altStack) + (g_altStackMapped - kAltStack))
+			{
+				stack_t off {};
+				off.ss_flags = SS_DISABLE;
+				sigaltstack(&off, nullptr);
+			}
+			munmap(g_altStack, g_altStackMapped);
+			g_altStack = nullptr;
 		}
 		EndReports();
 	}
@@ -436,11 +472,15 @@ namespace
 	void *g_firstSeen = nullptr;
 	thread_local const EXCEPTION_RECORD *t_record = nullptr;
 	thread_local DWORD t_code = 0;
+	// Exceptions raised on this thread: one passed twice has none raised in between.
+	thread_local unsigned t_raised = 0;
+	unsigned g_lastRaised = 0;
 
 	LONG CALLBACK OnFirstChance(EXCEPTION_POINTERS *pointers)
 	{
 		t_record = pointers->ExceptionRecord;
 		t_code = pointers->ExceptionRecord->ExceptionCode;
+		t_raised++;
 		return EXCEPTION_CONTINUE_SEARCH;
 	}
 
@@ -477,7 +517,7 @@ namespace
 		{
 			return;
 		}
-		if (record.ExceptionAddress == g_lastAddress && code == g_lastCode && self == g_lastThread)
+		if (record.ExceptionAddress == g_lastAddress && code == g_lastCode && self == g_lastThread && t_raised == g_lastRaised)
 		{
 			g_reporting.store(0);
 			return;
@@ -485,6 +525,7 @@ namespace
 		g_lastAddress = record.ExceptionAddress;
 		g_lastCode = code;
 		g_lastThread = self;
+		g_lastRaised = t_raised;
 
 		// Before Describe: a fault there would end the process unflushed.
 		const signals::RawFile file = log->FlushForSignal();

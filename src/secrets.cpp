@@ -88,11 +88,37 @@ namespace secrets
 			return false;
 		}
 
+		// Between _ or - and either end: "pass" anywhere would also match bypass, overpass and passive.
+		bool HasPart(const char *name, size_t length, const char *part)
+		{
+			for (size_t at = 0; at < length;)
+			{
+				size_t end = at;
+				while (end < length && !IsSeparator(name[end]))
+				{
+					end++;
+				}
+				if (EqualsLoosely(name + at, end - at, part))
+				{
+					return true;
+				}
+				at = end + 1;
+			}
+			return false;
+		}
+
 		bool IsSecret(const char *name, size_t length)
 		{
 			for (const char *part : {"password", "token", "authkey", "apikey", "secret", "webhook"})
 			{
 				if (ContainsLoosely(name, length, part))
+				{
+					return true;
+				}
+			}
+			for (const char *part : {"pass", "passwd", "pwd"})
+			{
+				if (HasPart(name, length, part))
 				{
 					return true;
 				}
@@ -131,7 +157,13 @@ namespace secrets
 			return end;
 		}
 
-		// Hands emit the text in pieces, with each secret value replaced by <hidden>. Allocates nothing.
+		// tier0's severity tag, "(warning)", and the engine history's "<n>(<time>):".
+		bool IsLinePrefix(const char *word, size_t length)
+		{
+			return length >= 2 && ((word[0] == '(' && word[length - 1] == ')') || (word[length - 2] == ')' && word[length - 1] == ':'));
+		}
+
+		// Passes the text to emit in pieces, with each secret value replaced by <hidden>. Allocates nothing.
 		template<typename Emit>
 		void Scan(const char *text, size_t size, Emit emit)
 		{
@@ -144,16 +176,40 @@ namespace secrets
 			};
 
 			size_t pos = 0;
+			// Before a line's first word, past its timestamp, [tags], severity and the history's "<n>(<time>):".
+			bool lead = true;
 			while (pos < size)
 			{
 				while (pos < size && IsSpace(text[pos]))
 				{
+					lead |= text[pos] == '\n';
 					pos++;
 				}
 				const size_t start = pos;
 				while (pos < size && !IsSpace(text[pos]))
 				{
 					pos++;
+				}
+				if (start == size)
+				{
+					break;
+				}
+				const bool first = lead;
+				if (lead)
+				{
+					const size_t lineEnd = Find(text, size, start, '\n');
+					// The timestamp's tag holds a space.
+					const size_t close = text[start] == '[' ? Find(text, lineEnd, start, ']') : lineEnd;
+					if (close < lineEnd)
+					{
+						pos = close + 1;
+						continue;
+					}
+					if (IsLinePrefix(text + start, pos - start))
+					{
+						continue;
+					}
+					lead = false;
 				}
 				const size_t markerLength = sizeof(kLogonToken) - 1;
 				const size_t rconLength = sizeof(kRcon) - 1;
@@ -243,6 +299,36 @@ namespace secrets
 					}
 					hide(value, end);
 					pos = end;
+				}
+				// tier0's cvarlist ("name   : value   : flags : help") and find ("name   value   default   flags   help") rows show
+				// every value, protected or not. Names with a _ only: "Token refreshed" is no row.
+				else if (first && Find(text, pos, start, '_') < pos && IsSecret(text + start, pos - start))
+				{
+					size_t lineEnd = Find(text, size, pos, '\n');
+					while (lineEnd > pos && text[lineEnd - 1] == '\r')
+					{
+						lineEnd--;
+					}
+					size_t at = pos;
+					while (at < lineEnd && text[at] == ' ')
+					{
+						at++;
+					}
+					if (at > pos && at < lineEnd && text[at] != '=')
+					{
+						size_t value = at;
+						size_t end = lineEnd;
+						if (text[at] == ':' && at + 1 < lineEnd && text[at + 1] == ' ')
+						{
+							value = at + 2;
+							for (end = value; end + 3 <= lineEnd && std::memcmp(text + end, " : ", 3) != 0; end++)
+							{
+							}
+							end = end + 3 <= lineEnd ? end : lineEnd;
+						}
+						hide(value, end);
+						pos = end;
+					}
 				}
 			}
 			emit(text + copied, size - copied);

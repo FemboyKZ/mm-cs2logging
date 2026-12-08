@@ -3,8 +3,10 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <chrono>
 #include <initializer_list>
 #include <iterator>
+#include <thread>
 
 #ifdef __linux__
 #include <fcntl.h>
@@ -23,22 +25,32 @@ namespace stack_trace
 		constexpr int kMaxFrames = 48;
 		constexpr uintptr_t kMaxScan = 4096;
 
-		// One trace at a time: a crash and a hang sample share the buffers.
-		std::atomic_flag g_busy = ATOMIC_FLAG_INIT;
+		// One trace at a time: a crash and a hang sample share the buffers. The thread taking one, or 0.
+		std::atomic<unsigned long> g_holder {0};
 
+		// Another thread's trace ends soon; one this thread left behind (a fault inside it) never does.
 		bool Lock(signals::Text &out)
 		{
-			if (g_busy.test_and_set(std::memory_order_acquire))
+			const unsigned long self = signals::CurrentThread();
+			for (int waited = 0;; waited++)
 			{
-				out.Add("  (no stack trace, another one is being taken)\n");
-				return false;
+				unsigned long holder = 0;
+				if (g_holder.compare_exchange_strong(holder, self, std::memory_order_acquire))
+				{
+					return true;
+				}
+				if (holder == self || waited == 500)
+				{
+					out.Add("  (no stack trace, another one is being taken)\n");
+					return false;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
 			}
-			return true;
 		}
 
 		void Unlock()
 		{
-			g_busy.clear(std::memory_order_release);
+			g_holder.store(0, std::memory_order_release);
 		}
 
 		bool IndirectCallBefore(const unsigned char *p, uintptr_t room)
@@ -629,7 +641,8 @@ namespace stack_trace
 
 				if (entry)
 				{
-					if (!Unwind(base, inside, entry, context))
+					// pc, as the OS does: the epilog check decodes there, and pc - 1 may read as a ret.
+					if (!Unwind(base, pc, entry, context))
 					{
 						break;
 					}

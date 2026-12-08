@@ -41,10 +41,15 @@ namespace
 		return out;
 	}
 
+	std::string WarnLine(const std::string &text)
+	{
+		return std::string("[") + mmu::log::Tag() + "] [WARN] " + text;
+	}
+
 	// File only: on the console it would repeat every batch while saving lags.
 	void AddNote(std::string &batch, std::chrono::system_clock::time_point time, const std::string &text)
 	{
-		batch += Timestamp(time) + "[" + mmu::log::Tag() + "] [WARN] " + text;
+		batch += Timestamp(time) + WarnLine(text);
 	}
 
 	const char *SeverityTag(LoggingSeverity_t severity)
@@ -144,6 +149,11 @@ void ConsoleLog::Stop()
 // No allocation and no blocking lock: the crashed thread may hold any of them.
 signals::RawFile ConsoleLog::FlushForSignal()
 {
+	// Interrupted inside Log: the writer can't take the queue, and this thread must not touch it.
+	if (m_owner.load() == std::this_thread::get_id())
+	{
+		return m_file.Dup();
+	}
 	if (std::this_thread::get_id() != m_writer.get_id())
 	{
 		const unsigned wanted = m_flushWanted.fetch_add(1) + 1;
@@ -160,7 +170,7 @@ signals::RawFile ConsoleLog::FlushForSignal()
 
 	// The writer is this thread, stuck or gone.
 	const signals::RawFile file = m_file.Dup();
-	if (file == signals::kNoFile || m_owner.load() == std::this_thread::get_id())
+	if (file == signals::kNoFile)
 	{
 		return file;
 	}
@@ -258,7 +268,22 @@ void ConsoleLog::Log(const LoggingContext_t *pContext, const tchar *pMessage)
 			m_tier0Line.clear();
 		}
 	}
-	m_wake.notify_one();
+}
+
+void ConsoleLog::Report(const std::string &text)
+{
+	std::string note;
+	AddNote(note, std::chrono::system_clock::now(), text);
+	{
+		Locked locked(*this);
+		m_reports += note;
+	}
+	const std::string line = WarnLine(text);
+	const signals::RawFile err = signals::StdErr();
+	if (err != signals::kNoFile)
+	{
+		signals::WriteRaw(err, line.data(), line.size());
+	}
 }
 
 void ConsoleLog::SetFileHeader(const std::string &line)
@@ -275,8 +300,10 @@ bool ConsoleLog::FlushAsked() const
 
 void ConsoleLog::WriterLoop()
 {
+	signals::BlockFileSizeSignal();
 	std::string batch;
 	std::string header;
+	std::string reports;
 	std::vector<std::string> tier0Lines;
 	for (;;)
 	{
@@ -299,6 +326,7 @@ void ConsoleLog::WriterLoop()
 				header.swap(m_fileHeader);
 				m_fileHeader.clear();
 			}
+			reports.swap(m_reports);
 			stop = m_stop;
 			flush = FlushAsked();
 			flushWanted = m_flushWanted.load();
@@ -314,6 +342,8 @@ void ConsoleLog::WriterLoop()
 			AddNote(batch, std::chrono::system_clock::now(),
 					std::to_string(dropped) + " bytes of console output could not be saved, saving fell behind.\n");
 		}
+		batch += reports;
+		reports.clear();
 
 		if (!batch.empty())
 		{

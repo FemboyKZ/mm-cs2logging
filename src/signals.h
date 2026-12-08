@@ -39,8 +39,11 @@ namespace signals
 	void CloseRaw(RawFile file);
 	RawFile StdErr();
 
-	// Never started or joined; on Windows also ended, as at the process exit.
+	// Never started, or joined; on Windows also ended unjoined, as ExitProcess ends threads.
 	bool ThreadFinished(std::thread &thread);
+
+	// The kernel's id of the calling thread. Signal-safe.
+	unsigned long CurrentThread();
 
 #ifdef __linux__
 	// /proc/<pid>/comm; a thread id works too.
@@ -51,6 +54,12 @@ namespace signals
 	bool Install(int sig, Handler handler, struct sigaction *previous);
 	// Only while the handler is still ours: a replacement may chain to it.
 	bool Restore(int sig, Handler handler, const struct sigaction &previous);
+
+	// This thread's writes past RLIMIT_FSIZE fail with EFBIG instead of a fatal SIGXFSZ.
+	void BlockFileSizeSignal();
+
+	// Past dlclose: a handler that replaced ours may still chain to it.
+	void KeepLoaded();
 
 	// Threads started in its scope never take a stop signal: its report would flush the log from them.
 	class StopSignalsBlocked
@@ -65,6 +74,8 @@ namespace signals
 #else
 	// Its SetThreadDescription name, without allocating.
 	void ThreadName(unsigned long threadId, Text &out);
+
+	inline void BlockFileSizeSignal() {}
 
 	class StopSignalsBlocked
 	{

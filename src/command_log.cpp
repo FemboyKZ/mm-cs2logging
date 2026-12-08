@@ -6,13 +6,15 @@
 #include <engine2/ivengineserver2.h>
 
 #include <chrono>
+#include <cstring>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 
 namespace
 {
-	constexpr int kMaxChangesPerSecond = 10;
+	constexpr int kMaxPerSecond = 10;
 
 	struct Rate
 	{
@@ -22,46 +24,82 @@ namespace
 		int skipped = 0;
 	};
 
-	std::mutex g_rateMutex;
-	// By name address. Never destroyed: exit() without Unload leaves the callback installed.
-	auto &g_rates = *new std::unordered_map<const char *, Rate>;
+	// Never destroyed: exit() without Unload leaves the callback installed.
+	std::mutex &g_rateMutex = *new std::mutex;
+	auto &g_rates = *new std::unordered_map<std::string, Rate>;
+	Rate g_playerRates[64];
 
-	bool WithinRate(const char *name)
+	struct Verdict
+	{
+		bool muted;
+		bool muting;      // this one starts the mute
+		int unmutedAfter; // a mute ended, with this many left out; else -1
+	};
+
+	// Under g_rateMutex.
+	Verdict Count(Rate &rate, std::chrono::steady_clock::time_point now)
+	{
+		Verdict verdict {false, false, -1};
+		if (now - rate.windowStart >= std::chrono::seconds(1))
+		{
+			// Or a whole second passed without one.
+			if (rate.muted && (rate.count <= kMaxPerSecond || now - rate.windowStart >= std::chrono::seconds(2)))
+			{
+				rate.muted = false;
+				verdict.unmutedAfter = rate.skipped;
+				rate.skipped = 0;
+			}
+			rate.windowStart = now;
+			rate.count = 0;
+		}
+		verdict.muting = ++rate.count > kMaxPerSecond && !rate.muted;
+		rate.muted |= verdict.muting;
+		rate.skipped += rate.muted;
+		verdict.muted = rate.muted;
+		return verdict;
+	}
+
+	bool ChangeWithinRate(const char *name)
 	{
 		const auto now = std::chrono::steady_clock::now();
-		int unmutedAfter = -1;
-		bool muting = false;
-		bool muted;
+		Verdict verdict;
 		{
 			std::lock_guard<std::mutex> lock(g_rateMutex);
-			Rate &rate = g_rates[name];
-			if (now - rate.windowStart >= std::chrono::seconds(1))
-			{
-				// Or a whole second passed without a change.
-				if (rate.muted && (rate.count <= kMaxChangesPerSecond || now - rate.windowStart >= std::chrono::seconds(2)))
-				{
-					rate.muted = false;
-					unmutedAfter = rate.skipped;
-					rate.skipped = 0;
-				}
-				rate.windowStart = now;
-				rate.count = 0;
-			}
-			muting = ++rate.count > kMaxChangesPerSecond && !rate.muted;
-			rate.muted |= muting;
-			rate.skipped += rate.muted;
-			muted = rate.muted;
+			verdict = Count(g_rates[name], now);
 		}
-		if (unmutedAfter >= 0)
+		if (verdict.unmutedAfter >= 0)
 		{
-			MMU_LOG_INFO("Cvar %s slowed down, %d changes were not logged.\n", name, unmutedAfter);
+			MMU_LOG_INFO("Cvar %s slowed down, %d changes were not logged.\n", name, verdict.unmutedAfter);
 		}
-		if (muting)
+		if (verdict.muting)
 		{
-			MMU_LOG_INFO("Cvar %s changes more than %d times a second, its changes are not logged until it slows down.\n", name,
-						 kMaxChangesPerSecond);
+			MMU_LOG_INFO("Cvar %s changes more than %d times a second, its changes are not logged until it slows down.\n", name, kMaxPerSecond);
 		}
-		return !muted;
+		return !verdict.muted;
+	}
+
+	// Spam would push older files out past max_size_mb. Cfg files run as the server, never limited.
+	bool CommandWithinRate(int slot)
+	{
+		if (slot >= static_cast<int>(std::size(g_playerRates)))
+		{
+			return true;
+		}
+		const auto now = std::chrono::steady_clock::now();
+		Verdict verdict;
+		{
+			std::lock_guard<std::mutex> lock(g_rateMutex);
+			verdict = Count(g_playerRates[slot], now);
+		}
+		if (verdict.unmutedAfter >= 0)
+		{
+			MMU_LOG_INFO("Player %d slowed down, %d commands were not logged.\n", slot, verdict.unmutedAfter);
+		}
+		if (verdict.muting)
+		{
+			MMU_LOG_INFO("Player %d sends more than %d commands a second, they are not logged until it slows down.\n", slot, kMaxPerSecond);
+		}
+		return !verdict.muted;
 	}
 } // namespace
 
@@ -114,7 +152,7 @@ void CommandLog::Stop()
 KHook::Return<void> CommandLog::OnDispatch(ICvar *, ConCommandRef command, const CCommandContext &context, const CCommand &args)
 {
 	const int slot = context.GetPlayerSlot().Get();
-	if (slot >= 0 && m_commands != Commands::All)
+	if (slot >= 0 && (m_commands != Commands::All || !CommandWithinRate(slot)))
 	{
 		return {KHook::Action::Ignore};
 	}
@@ -125,13 +163,18 @@ KHook::Return<void> CommandLog::OnDispatch(ICvar *, ConCommandRef command, const
 	{
 		if (secrets::IsSecretName(args.Arg(i)))
 		{
+			// A quoted argument may hold the value too: alias x "sv_password y".
+			const int kept = std::strpbrk(args.Arg(i), " \t") ? i : i + 1;
 			line.clear();
-			for (int j = 0; j <= i; j++)
+			for (int j = 0; j < kept; j++)
 			{
 				line += j ? " " : "";
 				line += args.Arg(j);
 			}
-			line += i + 1 < args.ArgC() ? " (arguments hidden)" : "";
+			if (kept < args.ArgC())
+			{
+				line += line.empty() ? "(arguments hidden)" : " (arguments hidden)";
+			}
 			break;
 		}
 	}
@@ -163,7 +206,7 @@ void CommandLog::OnCvarChanged(ConVarRefAbstract *ref, CSplitScreenSlot, const c
 		return;
 	}
 	const char *name = ref->GetName();
-	if (!WithinRate(name))
+	if (!ChangeWithinRate(name))
 	{
 		return;
 	}

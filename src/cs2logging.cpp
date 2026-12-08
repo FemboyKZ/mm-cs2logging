@@ -24,18 +24,18 @@ PLUGIN_GLOBALVARS();
 namespace
 {
 	// Not statics: the engine also exit()s without Unload, and a joinable std::thread would abort.
-	ConsoleLog *g_ConsoleLog = nullptr;
-	HangWatch *g_HangWatch = nullptr;
-	SteamState g_SteamState;
-	CommandLog g_CommandLog;
+	ConsoleLog *g_consoleLog = nullptr;
+	HangWatch *g_hangWatch = nullptr;
+	SteamState g_steamState;
+	CommandLog g_commandLog;
 
 	struct FlushAtExit
 	{
 		~FlushAtExit()
 		{
-			if (g_ConsoleLog)
+			if (g_consoleLog)
 			{
-				const signals::RawFile file = g_ConsoleLog->FlushForSignal();
+				const signals::RawFile file = g_consoleLog->FlushForSignal();
 				if (file != signals::kNoFile)
 				{
 					signals::CloseRaw(file);
@@ -148,28 +148,30 @@ bool CS2LoggingPlugin::Load(PluginId id, ISmmAPI *ismm, char *error, size_t maxl
 		MMU_LOG_WARN("cfg/cs2logging/core.cfg could not be read to its end, the keys not read keep their defaults.\n");
 	}
 
-	g_ConsoleLog = new ConsoleLog;
+	g_consoleLog = new ConsoleLog;
 	// First, so the first file starts with the Steam state.
-	g_SteamState.Start([](const std::string &summary) { g_ConsoleLog->SetFileHeader(summary); });
-	g_ConsoleLog->Start(base / "addons" / "cs2logging" / "logs", config.retentionDays, static_cast<uint64_t>(config.maxSizeMb) << 20,
+	g_steamState.Start([](const std::string &summary) { g_consoleLog->SetFileHeader(summary); });
+	g_consoleLog->Start(base / "addons" / "cs2logging" / "logs", config.retentionDays, static_cast<uint64_t>(config.maxSizeMb) << 20,
 						config.captureStdout);
-	fatal_signals::Start(*g_ConsoleLog);
+	fatal_signals::Start(*g_consoleLog);
 	if (config.hangSeconds > 0)
 	{
-		g_HangWatch = new HangWatch;
-		g_HangWatch->Start(config.hangSeconds);
+		g_hangWatch = new HangWatch;
+		g_hangWatch->Start(config.hangSeconds, [](const std::string &text) { g_consoleLog->Report(text); });
 	}
 	auto *cvar = static_cast<ICvar *>(ismm->VInterfaceMatch(ismm->GetEngineFactory(), CVAR_INTERFACE_VERSION, 0));
 	auto *engine = static_cast<IVEngineServer2 *>(ismm->VInterfaceMatch(ismm->GetEngineFactory(), INTERFACEVERSION_VENGINESERVER, 0));
-	if (!cvar && (config.logCommands != CommandLog::Commands::Off || config.logCvars))
+	if (!cvar)
 	{
-		MMU_LOG_WARN("%s not found, commands and cvar changes are not logged.\n", CVAR_INTERFACE_VERSION);
+		MMU_LOG_WARN(
+			"%s not found: commands and cvar changes are not logged, and a protected cvar's value is hidden only if its name looks secret.\n",
+			CVAR_INTERFACE_VERSION);
 	}
 	if (cvar && !engine && config.logCommands == CommandLog::Commands::All)
 	{
 		MMU_LOG_WARN("%s not found, players' commands are logged without their SteamID.\n", INTERFACEVERSION_VENGINESERVER);
 	}
-	g_CommandLog.Start(cvar, engine, config.logCommands, config.logCvars);
+	g_commandLog.Start(cvar, engine, config.logCommands, config.logCvars);
 
 	std::string kept = config.retentionDays > 0 ? "files are kept " + std::to_string(config.retentionDays) + " days" : "";
 	if (config.maxSizeMb > 0)
@@ -184,18 +186,18 @@ bool CS2LoggingPlugin::Load(PluginId id, ISmmAPI *ismm, char *error, size_t maxl
 bool CS2LoggingPlugin::Unload(char *error, size_t maxlen)
 {
 	MMU_LOG_INFO("Plugin unloaded.\n");
-	g_CommandLog.Stop();
-	if (g_HangWatch)
+	g_commandLog.Stop();
+	if (g_hangWatch)
 	{
-		g_HangWatch->Stop();
-		delete g_HangWatch;
-		g_HangWatch = nullptr;
+		g_hangWatch->Stop();
+		delete g_hangWatch;
+		g_hangWatch = nullptr;
 	}
 	fatal_signals::Stop();
-	g_SteamState.Stop();
-	g_ConsoleLog->Stop();
-	delete g_ConsoleLog;
-	g_ConsoleLog = nullptr;
+	g_steamState.Stop();
+	g_consoleLog->Stop();
+	delete g_consoleLog;
+	g_consoleLog = nullptr;
 	mmu::log::Shutdown();
 	return true;
 }

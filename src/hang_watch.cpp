@@ -73,7 +73,11 @@ namespace
 		// An unanswered sample may still be pending: its default action would end the process once delivered.
 		struct sigaction ignore {};
 		ignore.sa_handler = SIG_IGN;
-		signals::Restore(g_sampleSignal, &OnSample, g_unanswered ? ignore : g_previousSample);
+		if (!signals::Restore(g_sampleSignal, &OnSample, g_unanswered ? ignore : g_previousSample))
+		{
+			signals::KeepLoaded();
+			MMU_LOG_WARN("The hang sampler's signal %d was taken over and may still lead here, cs2logging stays in memory.\n", g_sampleSignal);
+		}
 		g_sampleSignal = 0;
 		g_unanswered = false;
 	}
@@ -112,9 +116,10 @@ namespace
 #endif
 } // namespace
 
-void HangWatch::Start(int seconds)
+void HangWatch::Start(int seconds, std::function<void(const std::string &)> report)
 {
 	m_seconds = seconds;
+	m_report = std::move(report);
 #ifdef __linux__
 	g_mainThread = pthread_self();
 	InstallSampler();
@@ -186,20 +191,6 @@ void HangWatch::Loop()
 			continue;
 		}
 		stuck = true;
-		const std::string text =
-			"The main thread has not run a frame for " + std::to_string((NowMs() - last) / 1000) + " s, it is at:\n" + SampleMainThread();
-		// tier0 cuts a message at 2047 bytes, newline included.
-		constexpr size_t kPart = 1900;
-		for (size_t from = 0; from < text.size();)
-		{
-			size_t to = text.size();
-			if (to - from > kPart)
-			{
-				const size_t newline = text.rfind('\n', from + kPart - 1);
-				to = newline != std::string::npos && newline >= from ? newline + 1 : from + kPart;
-			}
-			MMU_LOG_WARN("%.*s", static_cast<int>(to - from), text.data() + from);
-			from = to;
-		}
+		m_report("The main thread has not run a frame for " + std::to_string((NowMs() - last) / 1000) + " s, it is at:\n" + SampleMainThread());
 	}
 }

@@ -365,6 +365,13 @@ namespace
 		return nullptr;
 	}
 
+	// From this code offset on, the caller's frame starts at rsp + cfa.
+	struct CfaStep
+	{
+		size_t offset;
+		size_t cfa;
+	};
+
 	struct Patch
 	{
 		const char *library;
@@ -377,6 +384,9 @@ namespace
 		uint8_t patched[16] = {};
 		uint8_t paddingOriginal[5] = {};
 		uint8_t paddingPatched[5] = {};
+		size_t trampolineSize = 0;
+		CfaStep trampolineStep = {};
+		int trampolineSteps = 0;
 	};
 
 	// glibc before 2.34 has its own write in libpthread, which is what threaded programs call.
@@ -391,6 +401,7 @@ namespace
 	{
 		std::atomic<int32_t> inside;    // threads in a capture
 		std::atomic<void *> capture[4]; // null once stopped
+		alignas(8) uint8_t ehFrame[1024];
 	};
 
 	// Never unmapped: a write can block with a relay's return address on its stack long after Stop. Plugin code is only there while copying.
@@ -400,16 +411,31 @@ namespace
 	constexpr size_t kTrampoline = 64;
 
 	// Entered by a jump from the start of write or writev, with its arguments in rdi, rsi, rdx and rsp % 16 == 8.
-	void EmitRelay(uint8_t *at, const uint8_t *trampoline, std::atomic<int32_t> *inside, std::atomic<void *> *capture)
+	// Returns its size; steps gets where its pushes and pops move the caller's frame.
+	size_t EmitRelay(uint8_t *start, const uint8_t *trampoline, std::atomic<int32_t> *inside, std::atomic<void *> *capture, CfaStep (&steps)[8])
 	{
+		uint8_t *at = start;
+		int step = 0;
+		auto moved = [&](size_t cfa) { steps[step++] = {static_cast<size_t>(at - start), cfa}; };
 		Put(at, {0x83, 0xff, 0x02}); // cmp edi, 2
 		Put(at, {0x0f, 0x87});       // ja trampoline: other fds, negative ones too
 		PutRel(at, trampoline);
-		Put(at, {0x57, 0x56, 0x52}); // push rdi; push rsi; push rdx
-		Put(at, {0xe8});             // call trampoline: the real write
+		Put(at, {0x57}); // push rdi
+		moved(16);
+		Put(at, {0x56}); // push rsi
+		moved(24);
+		Put(at, {0x52}); // push rdx
+		moved(32);
+		Put(at, {0xe8}); // call trampoline: the real write
 		PutRel(at, trampoline);
-		Put(at, {0x5a, 0x5e, 0x5f}); // pop rdx; pop rsi; pop rdi
-		Put(at, {0x50});             // push rax
+		Put(at, {0x5a}); // pop rdx
+		moved(24);
+		Put(at, {0x5e}); // pop rsi
+		moved(16);
+		Put(at, {0x5f}); // pop rdi
+		moved(8);
+		Put(at, {0x50}); // push rax
+		moved(16);
 		Put(at, {0x48, 0x89, 0xc1}); // mov rcx, rax
 		Put(at, {0xf0, 0xff, 0x05}); // lock inc dword [inside]: before reading capture, which Stop clears before waiting
 		PutRel(at, inside);
@@ -421,10 +447,119 @@ namespace
 		Put(at, {0xf0, 0xff, 0x0d}); // lock dec dword [inside]
 		PutRel(at, inside);
 		Put(at, {0x58}); // pop rax
+		moved(8);
 		Put(at, {0xc3}); // ret
+		return static_cast<size_t>(at - start);
 	}
 
-	bool Prepare(Patch &patch, int index, uint8_t *function, std::string &error)
+	// .eh_frame records: a CIE, an FDE per piece of code (absolute addresses), a zero terminator.
+	struct EhFrame
+	{
+		uint8_t *start;
+		uint8_t *at;
+
+		void Byte(uint8_t b)
+		{
+			*at++ = b;
+		}
+
+		void Word(uint32_t value)
+		{
+			std::memcpy(at, &value, sizeof(value));
+			at += sizeof(value);
+		}
+
+		void Address(uint64_t value)
+		{
+			std::memcpy(at, &value, sizeof(value));
+			at += sizeof(value);
+		}
+
+		// Pads the record with DW_CFA_nop and fills in its length.
+		void End(uint8_t *record)
+		{
+			while ((at - record) % 8)
+			{
+				Byte(0);
+			}
+			const uint32_t length = static_cast<uint32_t>(at - record - 4);
+			std::memcpy(record, &length, sizeof(length));
+		}
+
+		void Cie()
+		{
+			uint8_t *record = at;
+			Word(0);
+			Word(0); // a CIE
+			Byte(1);
+			Byte('z');
+			Byte('R');
+			Byte(0);
+			Byte(1);    // code alignment
+			Byte(0x78); // data alignment -8
+			Byte(16);   // return address: rip
+			Byte(1);
+			Byte(0x00); // DW_EH_PE_absptr
+			Byte(0x0c); // DW_CFA_def_cfa rsp, 8
+			Byte(7);
+			Byte(8);
+			Byte(0x90); // DW_CFA_offset rip, cfa - 8
+			Byte(1);
+			End(record);
+		}
+
+		void Fde(const uint8_t *code, size_t size, const CfaStep *steps, int count)
+		{
+			uint8_t *record = at;
+			Word(0);
+			Word(static_cast<uint32_t>(at - start)); // back to the CIE
+			Address(reinterpret_cast<uint64_t>(code));
+			Address(size);
+			Byte(0);
+			size_t offset = 0;
+			for (int i = 0; i < count; i++)
+			{
+				Byte(static_cast<uint8_t>(0x40 | (steps[i].offset - offset))); // DW_CFA_advance_loc, under 64 bytes
+				Byte(0x0e);                                                    // DW_CFA_def_cfa_offset, ULEB128
+				for (size_t cfa = steps[i].cfa;; cfa >>= 7)
+				{
+					if (cfa < 0x80)
+					{
+						Byte(static_cast<uint8_t>(cfa));
+						break;
+					}
+					Byte(static_cast<uint8_t>(0x80 | (cfa & 0x7f)));
+				}
+				offset = steps[i].offset;
+			}
+			End(record);
+		}
+	};
+
+	// Without it a thread cancelled in a captured write unwinds no further than the relay and skips its cleanups.
+	// glibc unwinds a cancellation with libgcc_s, which it loads itself: the frames go there, whatever this module links.
+	void RegisterUnwind(const uint8_t *relays[], const size_t relaySizes[], const CfaStep (&relaySteps)[8])
+	{
+		EhFrame eh {g_shared->ehFrame, g_shared->ehFrame};
+		eh.Cie();
+		for (int i = 0; i < 4; i++)
+		{
+			if (relays[i])
+			{
+				eh.Fde(relays[i], relaySizes[i], relaySteps, 8);
+				eh.Fde(relays[i] + kTrampoline, g_patches[i].trampolineSize, &g_patches[i].trampolineStep, g_patches[i].trampolineSteps);
+			}
+		}
+		eh.Word(0);
+		void *gcc = dlopen("libgcc_s.so.1", RTLD_NOW);
+		auto registerFrame = gcc ? reinterpret_cast<void (*)(void *)>(dlsym(gcc, "__register_frame")) : nullptr;
+		if (registerFrame)
+		{
+			registerFrame(g_shared->ehFrame);
+		}
+	}
+
+	bool Prepare(Patch &patch, int index, uint8_t *function, size_t &relaySize, CfaStep (&relaySteps)[8], std::string &error)
 	{
 		char text[160];
 		Decoded d;
@@ -443,7 +578,7 @@ namespace
 		uint8_t *relay = g_page + kSlot * index;
 		uint8_t *trampoline = relay + kTrampoline;
 		g_shared->capture[index].store(patch.capture);
-		EmitRelay(relay, trampoline, &g_shared->inside, &g_shared->capture[index]);
+		relaySize = EmitRelay(relay, trampoline, &g_shared->inside, &g_shared->capture[index], relaySteps);
 
 		uint8_t *moved = function + d.keep;
 		std::memcpy(trampoline, moved, d.len);
@@ -462,6 +597,14 @@ namespace
 			std::memcpy(trampoline + 2, &fixed32, sizeof(fixed32));
 		}
 		Jump14(trampoline + d.len, moved + d.len);
+		patch.trampolineSize = d.len + 14;
+		// Entered by a call or a jump with the return address on top; sub rsp moves the frame.
+		patch.trampolineSteps = 0;
+		if (moved[0] == 0x48 && moved[1] == 0x83 && moved[2] == 0xec)
+		{
+			patch.trampolineStep = {d.len, 8 + static_cast<size_t>(moved[3])};
+			patch.trampolineSteps = 1;
+		}
 
 		patch.function = function;
 		patch.viaPadding = d.len < 5;
@@ -579,9 +722,13 @@ namespace stdout_capture
 		{
 			g_shared = new (g_page + page) Shared {};
 		}
+		const uint8_t *relays[4] = {};
+		size_t relaySizes[4] = {};
+		CfaStep relaySteps[8];
 		for (int i = 0; ready && i < 4; i++)
 		{
-			ready = !targets[i] || Prepare(g_patches[i], i, targets[i], error);
+			ready = !targets[i] || Prepare(g_patches[i], i, targets[i], relaySizes[i], relaySteps, error);
+			relays[i] = targets[i] ? g_page + kSlot * i : nullptr;
 		}
 		if (ready && mprotect(g_page, page, PROT_READ | PROT_EXEC) != 0)
 		{
@@ -600,6 +747,7 @@ namespace stdout_capture
 			return false;
 		}
 
+		RegisterUnwind(relays, relaySizes, relaySteps);
 		for (int i = 0; i < 4; i++)
 		{
 			if (!targets[i])
@@ -661,17 +809,11 @@ namespace
 	}
 
 	// After the real call, with its arguments and result. The caller may still read GetLastError.
-	void CaptureWriteFile(HANDLE file, const void *data, DWORD size, DWORD *written, BOOL result)
+	template<int flag, DWORD unit>
+	void CaptureWrite(HANDLE file, const void *data, DWORD count, DWORD *written, BOOL result)
 	{
 		const DWORD error = GetLastError();
-		Capture(Stream(file), data, Written(result, written, size, error));
-		SetLastError(error);
-	}
-
-	void CaptureWriteConsoleW(HANDLE file, const void *data, DWORD chars, DWORD *written, BOOL result)
-	{
-		const DWORD error = GetLastError();
-		Capture(Stream(file) | kWide, data, Written(result, written, chars, error) * sizeof(wchar_t));
+		Capture(Stream(file) | flag, data, Written(result, written, count, error) * unit);
 		SetLastError(error);
 	}
 
@@ -682,9 +824,9 @@ namespace
 	};
 
 	const Patch kPatches[3] = {
-		{"WriteFile", reinterpret_cast<void *>(&CaptureWriteFile)},
-		{"WriteConsoleA", reinterpret_cast<void *>(&CaptureWriteFile)},
-		{"WriteConsoleW", reinterpret_cast<void *>(&CaptureWriteConsoleW)},
+		{"WriteFile", reinterpret_cast<void *>(&CaptureWrite<0, 1>)},
+		{"WriteConsoleA", reinterpret_cast<void *>(&CaptureWrite<0, 1>)},
+		{"WriteConsoleW", reinterpret_cast<void *>(&CaptureWrite<kWide, sizeof(wchar_t)>)},
 	};
 
 	struct Shared
@@ -800,6 +942,18 @@ namespace
 		VirtualProtect(at, sizeof(void *), old, &old);
 	}
 
+	// f runs only if the module is loaded, and it stays loaded meanwhile.
+	template<typename F>
+	void WithModuleAt(const void *address, F f)
+	{
+		HMODULE held;
+		if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, static_cast<LPCWSTR>(address), &held))
+		{
+			f(held);
+			FreeLibrary(held);
+		}
+	}
+
 	void *Relay(int patch)
 	{
 		return g_page + kSlot * patch;
@@ -847,15 +1001,14 @@ namespace
 		size_t kept = 0;
 		for (size_t i = 0; i < g_slotCount; i++)
 		{
-			HMODULE held;
-			if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(g_slots[i].at), &held))
-			{
-				if (*g_slots[i].at == Relay(g_slots[i].patch))
-				{
-					g_slots[kept++] = g_slots[i];
-				}
-				FreeLibrary(held);
-			}
+			WithModuleAt(g_slots[i].at,
+						 [&](HMODULE)
+						 {
+							 if (*g_slots[i].at == Relay(g_slots[i].patch))
+							 {
+								 g_slots[kept++] = g_slots[i];
+							 }
+						 });
 		}
 		g_slotCount = kept;
 	}
@@ -881,13 +1034,7 @@ namespace
 		const size_t count = needed / sizeof(HMODULE) < 1024 ? needed / sizeof(HMODULE) : 1024;
 		for (size_t i = 0; i < count; i++)
 		{
-			HMODULE held;
-			if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(modules[i]), &held))
-			{
-				continue;
-			}
-			PatchModule(reinterpret_cast<uint8_t *>(held));
-			FreeLibrary(held);
+			WithModuleAt(modules[i], [](HMODULE held) { PatchModule(reinterpret_cast<uint8_t *>(held)); });
 		}
 	}
 
@@ -970,13 +1117,8 @@ namespace stdout_capture
 			g_running = false;
 			for (size_t i = 0; i < g_slotCount; i++)
 			{
-				// Only in a module still loaded.
-				HMODULE held;
-				if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(g_slots[i].at), &held))
-				{
-					SetSlot(g_slots[i].at, Relay(g_slots[i].patch), g_shared->real[g_slots[i].patch]);
-					FreeLibrary(held);
-				}
+				const Slot &slot = g_slots[i];
+				WithModuleAt(slot.at, [&](HMODULE) { SetSlot(slot.at, Relay(slot.patch), g_shared->real[slot.patch]); });
 			}
 			g_slotCount = 0;
 		}

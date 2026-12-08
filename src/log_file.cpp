@@ -81,6 +81,11 @@ void LogFile::Write(const std::string &text, const std::string &header)
 	error = errno;
 	m_bytes += count;
 	NoteWrite(out.size() - count, error);
+	// Past RLIMIT_FSIZE: the next batch starts a new file.
+	if (count < out.size() && error == EFBIG)
+	{
+		Close();
+	}
 }
 
 void LogFile::Close()
@@ -88,7 +93,7 @@ void LogFile::Close()
 	if (m_file)
 	{
 		m_raw.store(signals::kNoFile);
-		for (int i = 0; i < 1000 && m_dupping.load() != 0; i++)
+		while (m_dupping.load() != 0)
 		{
 			std::this_thread::yield();
 		}

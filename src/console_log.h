@@ -25,6 +25,8 @@ public:
 	void SetFileHeader(const std::string &line);
 	// For a signal handler or the exit: saves what is queued, up to 1 s. Returns a dup to close, or kNoFile.
 	signals::RawFile FlushForSignal();
+	// Bypasses tier0, whose logging lock a stuck thread may hold.
+	void Report(const std::string &text);
 
 	void Log(const LoggingContext_t *pContext, const tchar *pMessage) override;
 
@@ -74,6 +76,7 @@ private:
 	bool m_stop = false;
 	// A changed header line, until the writer takes it.
 	std::string m_fileHeader;
+	std::string m_reports;
 	std::string m_tier0Line;
 	std::vector<std::string> m_tier0Lines;
 	std::atomic<unsigned> m_flushWanted {0};
