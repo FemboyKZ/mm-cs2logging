@@ -69,7 +69,6 @@ Frames are `module+offset` as IDA shows that build's binary; `(stack scan)` fram
   - Raw `syscall` output is not seen.
   - A `write` to stdout/stderr from an unreadable buffer crashes instead of returning `EFAULT`.
 - Crash reports are best effort. A stack overflow off the main thread is not in the file.
-  If the writer is stuck when the server crashes, the lines it still holds are saved without hiding secrets.
 - While the disk is full or writing fails, lines are dropped. The console warns once, and the file notes how much was lost.
 - `log_commands` can't tell the console, rcon, cfg files and plugins apart, so every map load logs its cfg files' commands.
 - `hang_seconds` starts with the Steam game server, whose callbacks count the frames. On Windows it logs no stack.

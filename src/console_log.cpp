@@ -189,7 +189,10 @@ int ConsoleLog::FlushForSignal()
 	const int fd = m_fd.load();
 	if (fd >= 0 && m_mutex.try_lock())
 	{
-		(void)!write(fd, m_pending.data(), m_pending.size());
+		int target = fd;
+		secrets::Redact(
+			m_pending.data(), m_pending.size(),
+			[](void *context, const char *data, size_t size) { (void)!write(*static_cast<int *>(context), data, size); }, &target);
 		m_pending.clear();
 		m_mutex.unlock();
 	}

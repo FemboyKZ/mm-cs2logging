@@ -1,24 +1,42 @@
 #include "secrets.h"
 
-#include <algorithm>
-#include <cctype>
 #include <cstring>
 
 namespace secrets
 {
 	namespace
 	{
-		bool ContainsNoCase(const char *text, const char *part)
+		constexpr char kHidden[] = "<hidden>";
+		constexpr char kLogonToken[] = "logon token '";
+
+		// ASCII only: the locale's tolower and isspace are not safe in a signal handler.
+		char Lower(char c)
 		{
-			const size_t length = std::strlen(part);
-			for (; *text; text++)
+			return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+		}
+
+		bool IsSpace(char c)
+		{
+			return c == ' ' || (c >= '\t' && c <= '\r');
+		}
+
+		size_t Find(const char *text, size_t size, size_t from, char c)
+		{
+			const void *found = from < size ? std::memchr(text + from, c, size - from) : nullptr;
+			return found ? static_cast<const char *>(found) - text : size;
+		}
+
+		bool ContainsNoCase(const char *name, size_t length, const char *part)
+		{
+			const size_t partLength = std::strlen(part);
+			for (size_t at = 0; at + partLength <= length; at++)
 			{
 				size_t i = 0;
-				while (i < length && text[i] && std::tolower(static_cast<unsigned char>(text[i])) == part[i])
+				while (i < partLength && Lower(name[at + i]) == part[i])
 				{
 					i++;
 				}
-				if (i == length)
+				if (i == partLength)
 				{
 					return true;
 				}
@@ -26,94 +44,139 @@ namespace secrets
 			return false;
 		}
 
-		bool IsSpace(char c)
+		bool Equals(const char *name, size_t length, const char *word)
 		{
-			return std::isspace(static_cast<unsigned char>(c)) != 0;
+			return std::strlen(word) == length && std::memcmp(name, word, length) == 0;
+		}
+
+		bool IsSecret(const char *name, size_t length)
+		{
+			for (const char *part : {"password", "token", "authkey", "apikey", "secret"})
+			{
+				if (ContainsNoCase(name, length, part))
+				{
+					return true;
+				}
+			}
+			// dathost_game_server_id is DatHost's own launch parameter, not a cvar.
+			return Equals(name, length, "sv_setsteamaccount") || Equals(name, length, "dathost_game_server_id");
 		}
 
 		// The value after a secret -name or +name: the next word, or a quoted string, unless it is the next parameter.
-		size_t HideParameterValue(std::string &text, size_t nameEnd)
+		// Returns the value's end, nameEnd if there is none.
+		size_t ParameterValue(const char *text, size_t size, size_t nameEnd, size_t &value)
 		{
-			size_t value = nameEnd;
-			while (value < text.size() && (text[value] == ' ' || text[value] == '\t'))
+			value = nameEnd;
+			while (value < size && (text[value] == ' ' || text[value] == '\t'))
 			{
 				value++;
 			}
-			if (value == nameEnd || value >= text.size() || text[value] == '\n' || text[value] == '\r' || text[value] == '-' || text[value] == '+')
+			if (value == nameEnd || value >= size || text[value] == '\n' || text[value] == '\r' || text[value] == '-' || text[value] == '+')
 			{
 				return nameEnd;
 			}
 			size_t end = value + 1;
 			if (text[value] == '"')
 			{
-				const size_t close = text.find('"', value + 1);
-				if (close != std::string::npos && close < text.find('\n', value + 1))
+				const size_t close = Find(text, size, value + 1, '"');
+				if (close < Find(text, size, value + 1, '\n'))
 				{
 					end = close + 1;
 				}
 			}
-			while (end < text.size() && !IsSpace(text[end]))
+			while (end < size && !IsSpace(text[end]))
 			{
 				end++;
 			}
-			text.replace(value, end - value, "<hidden>");
-			return value + 8;
+			return end;
+		}
+
+		// Hands emit the text in pieces, with each secret value replaced by <hidden>. Allocates nothing.
+		template<typename Emit>
+		void Scan(const char *text, size_t size, Emit emit)
+		{
+			size_t copied = 0;
+			auto hide = [&](size_t start, size_t end)
+			{
+				emit(text + copied, start - copied);
+				emit(kHidden, sizeof(kHidden) - 1);
+				copied = end;
+			};
+
+			size_t pos = 0;
+			while (pos < size)
+			{
+				while (pos < size && IsSpace(text[pos]))
+				{
+					pos++;
+				}
+				const size_t start = pos;
+				while (pos < size && !IsSpace(text[pos]))
+				{
+					pos++;
+				}
+				const size_t markerLength = sizeof(kLogonToken) - 1;
+				// The engine's own "Logging into Steam gameserver account with logon token 'ABCDEF12xxxx...'" keeps 8 characters.
+				if (size - start >= markerLength && std::memcmp(text + start, kLogonToken, markerLength) == 0)
+				{
+					const size_t value = start + markerLength;
+					const size_t close = Find(text, size, value, '\'');
+					if (close < Find(text, size, value, '\n'))
+					{
+						hide(value, close);
+						pos = close;
+					}
+				}
+				else if (pos - start >= 2 && (text[start] == '-' || text[start] == '+') && IsSecret(text + start + 1, pos - start - 1))
+				{
+					size_t value;
+					const size_t end = ParameterValue(text, size, pos, value);
+					if (end != pos)
+					{
+						hide(value, end);
+						pos = end;
+					}
+				}
+				// tier0 prints a cvar asked for by name as "name = value ( def. ... )", protected or not.
+				else if (pos > start && size - pos >= 3 && std::memcmp(text + pos, " = ", 3) == 0 && IsSecret(text + start, pos - start))
+				{
+					const size_t value = pos + 3;
+					const size_t newline = Find(text, size, value, '\n');
+					size_t end = value;
+					while (end < newline && !(text[end] == ' ' && end + 1 < size && text[end + 1] == '('))
+					{
+						end++;
+					}
+					hide(value, end);
+					pos = end;
+				}
+			}
+			emit(text + copied, size - copied);
 		}
 	} // namespace
 
 	bool IsSecretName(const char *name)
 	{
-		for (const char *part : {"password", "token", "authkey", "apikey", "secret"})
-		{
-			if (ContainsNoCase(name, part))
-			{
-				return true;
-			}
-		}
-		// dathost_game_server_id is DatHost's own launch parameter, not a cvar.
-		return std::strcmp(name, "sv_setsteamaccount") == 0 || std::strcmp(name, "dathost_game_server_id") == 0;
+		return IsSecret(name, std::strlen(name));
 	}
 
 	void Redact(std::string &text)
 	{
-		size_t pos = 0;
-		while (pos < text.size())
-		{
-			while (pos < text.size() && IsSpace(text[pos]))
-			{
-				pos++;
-			}
-			const size_t start = pos;
-			while (pos < text.size() && !IsSpace(text[pos]))
-			{
-				pos++;
-			}
-			if (pos - start >= 2 && (text[start] == '-' || text[start] == '+') && IsSecretName(text.substr(start + 1, pos - start - 1).c_str()))
-			{
-				pos = HideParameterValue(text, pos);
-			}
-			// tier0 prints a cvar asked for by name as "name = value ( def. ... )", protected or not.
-			else if (pos > start && text.compare(pos, 3, " = ") == 0 && IsSecretName(text.substr(start, pos - start).c_str()))
-			{
-				const size_t value = pos + 3;
-				const size_t newline = std::min(text.find('\n', value), text.size());
-				const size_t paren = text.find(" (", value);
-				const size_t end = paren < newline ? paren : newline;
-				text.replace(value, end - value, "<hidden>");
-				pos = value + 8;
-			}
-		}
+		std::string out;
+		out.reserve(text.size());
+		Scan(text.data(), text.size(), [&out](const char *data, size_t size) { out.append(data, size); });
+		text.swap(out);
+	}
 
-		// The engine's own "Logging into Steam gameserver account with logon token 'ABCDEF12xxxx...'" keeps 8 characters.
-		const std::string marker = "logon token '";
-		for (size_t at = text.find(marker); at != std::string::npos; at = text.find(marker, at + 1))
-		{
-			const size_t value = at + marker.size();
-			const size_t close = text.find('\'', value);
-			if (close != std::string::npos && close < text.find('\n', value))
-			{
-				text.replace(value, close - value, "<hidden>");
-			}
-		}
+	void Redact(const char *text, size_t size, void (*write)(void *context, const char *data, size_t size), void *context)
+	{
+		Scan(text, size,
+			 [&](const char *data, size_t length)
+			 {
+				 if (length)
+				 {
+					 write(context, data, length);
+				 }
+			 });
 	}
 } // namespace secrets
