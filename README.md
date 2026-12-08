@@ -9,8 +9,8 @@ Metamod: Source plugin that saves the CS2 server console to log files, for hosts
 - **Steam**: connection changes with the result codes the engine leaves out; each file starts with the Steam state.
 - **Crashes**: the crashing thread's stack and glibc's error message *(Linux)*.
 - **Stops and stalls**: stop signals with their sender, main thread stalls *(Linux)*.
-- **Commands and cvars**: who ran what, old and new values.
-- **Secrets hidden**: passwords, tokens, API keys and `sv_setsteamaccount`, including in the startup command line.
+- **Commands and cvars**: commands, with the player's SteamID for players' commands; cvar changes with old and new values.
+- **Secrets hidden**: passwords, tokens, API keys, webhooks and `sv_setsteamaccount`, including in the startup command line.
 
 ## Usage
 
@@ -26,7 +26,7 @@ Metamod: Source plugin that saves the CS2 server console to log files, for hosts
 
 ### Log files
 
-`addons/cs2logging/logs/console_<date>_<time>.log`, new at every server start, at midnight and at an eighth of `max_size_mb`.
+`addons/cs2logging/logs/console_<date>_<time>.log`, new at every server start, at midnight and at an eighth of `max_size_mb` (`_1`, `_2`, ... when two start in the same second).
 
 ```log
 ---- Steam: logged on, SteamID 90071992547409920, public IP 203.0.113.7, VAC secure ----
@@ -34,10 +34,10 @@ Metamod: Source plugin that saves the CS2 server console to log files, for hosts
 ...
 ---- live ----
 [2026-12-07 04:16:32.123] [General] Connection to Steam servers lost.
-[2026-12-07 04:16:32.124] [CS2Logging] (warning) [CS2Logging] [WARN] Lost the connection to Steam: NoConnection (3), Steam keeps retrying.
-[2026-12-07 04:16:32.124] [CS2Logging] [CS2Logging] [INFO] Command: changelevel kz_azure
-[2026-12-07 04:16:32.124] [CS2Logging] [CS2Logging] [INFO] Cvar mp_timelimit: 30 -> 60
-[2026-12-07 04:16:32.125] [CS2RTV] (warning) [CS2RTV] [WARN] Workshop: Steam failed to download 3835360980, result 3.
+[2026-12-07 04:16:32.124] [CS2Logging] [WARN] Lost the connection to Steam: NoConnection (3), Steam keeps retrying.
+[2026-12-07 04:16:32.124] [CS2Logging] [INFO] Command: changelevel kz_azure
+[2026-12-07 04:16:32.124] [CS2Logging] [INFO] Cvar mp_timelimit: 30 -> 60
+[2026-12-07 04:16:32.125] [CS2RTV] [WARN] Workshop: Steam failed to download 3835360980, result 3.
 [2026-12-07 04:16:33.480] [stderr] ...
 ---- SIGSEGV at address 0x0 in thread 4127 "cs2" (main thread) ----
   #0 libserver.so+0x1a2b3c
@@ -66,9 +66,8 @@ Frames are `module+offset` as IDA shows that build's binary; `(stack scan)` fram
 - The startup history stops at the engine's line limit, shown in the file's first line.
 - `capture_stdout`:
   - Only works on glibc builds whose `write`/`writev` it recognises (2.31, 2.36, 2.41), else it warns and is off.
-  - Lines arrive about 0.5 s late, the last 0.5 s before a crash can be lost.
+  - Lines arrive about 0.5 s late. A crash or a stop signal still saves them, `SIGKILL` and the OOM killer don't.
   - Raw `syscall` output is not seen.
-  - A `write` to stdout/stderr from an unreadable buffer crashes instead of returning `EFAULT`.
 - Crash reports are best effort. A stack overflow off the main thread is not in the file.
 - While the disk is full or writing fails, lines are dropped. The console warns once, and the file notes how much was lost.
 - `log_commands` can't tell the console, rcon, cfg files and plugins apart, so every map load logs its cfg files' commands.

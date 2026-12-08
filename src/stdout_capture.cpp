@@ -3,11 +3,14 @@
 #ifdef __linux__
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
+#include <initializer_list>
+#include <new>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>
@@ -18,9 +21,6 @@
 
 namespace
 {
-	using WriteFn = ssize_t (*)(int, const void *, size_t);
-	using WritevFn = ssize_t (*)(int, const struct iovec *, int);
-
 	constexpr size_t kBufferSize = 1 << 20;
 
 	struct Buffer
@@ -35,9 +35,6 @@ namespace
 	std::atomic<bool> g_lock {false};
 	std::atomic<pthread_t> g_owner {0};
 	std::atomic<size_t> g_dropped {0};
-	std::atomic<int> g_inFlight {0};
-
-	void *g_originals[4] = {};
 
 	// No allocation and no unbounded wait: these run inside malloc's error reporting and in crash handlers.
 	// A signal handler on the holder's own thread gives up at once, others yield to a descheduled holder up to kLockWaitNs.
@@ -117,33 +114,42 @@ namespace
 		Unlock();
 	}
 
-	template<int N>
-	ssize_t HookWrite(int fd, const void *buf, size_t count)
+	// Failures keep the output, except EFAULT (nothing readable) and EAGAIN/EINTR (the caller retries).
+	size_t Written(ssize_t result, int error, size_t asked)
 	{
-		g_inFlight.fetch_add(1, std::memory_order_relaxed);
-		if (fd == STDOUT_FILENO || fd == STDERR_FILENO)
+		if (result > 0)
 		{
-			Capture(fd, buf, count);
+			return static_cast<size_t>(result);
 		}
-		const ssize_t result = reinterpret_cast<WriteFn>(g_originals[N])(fd, buf, count);
-		g_inFlight.fetch_sub(1, std::memory_order_relaxed);
-		return result;
+		return result < 0 && error != EFAULT && error != EAGAIN && error != EINTR ? asked : 0;
 	}
 
-	template<int N>
-	ssize_t HookWritev(int fd, const struct iovec *iov, int iovcnt)
+	// Called by the relay after the real write, for fd 0 to 2.
+	void CaptureWrite(int fd, const void *buf, size_t count, ssize_t result)
 	{
-		g_inFlight.fetch_add(1, std::memory_order_relaxed);
 		if (fd == STDOUT_FILENO || fd == STDERR_FILENO)
 		{
+			Capture(fd, buf, Written(result, errno, count));
+		}
+	}
+
+	void CaptureWritev(int fd, const struct iovec *iov, int iovcnt, ssize_t result)
+	{
+		if (fd == STDOUT_FILENO || fd == STDERR_FILENO)
+		{
+			size_t asked = 0;
 			for (int i = 0; i < iovcnt; i++)
 			{
-				Capture(fd, iov[i].iov_base, iov[i].iov_len);
+				asked += iov[i].iov_len;
+			}
+			size_t left = Written(result, errno, asked);
+			for (int i = 0; i < iovcnt && left; i++)
+			{
+				const size_t part = iov[i].iov_len < left ? iov[i].iov_len : left;
+				Capture(fd, iov[i].iov_base, part);
+				left -= part;
 			}
 		}
-		const ssize_t result = reinterpret_cast<WritevFn>(g_originals[N])(fd, iov, iovcnt);
-		g_inFlight.fetch_sub(1, std::memory_order_relaxed);
-		return result;
 	}
 
 	// Only function starts seen in glibc 2.31, 2.36 and 2.41 are patched.
@@ -231,9 +237,14 @@ namespace
 		return done;
 	}
 
+	size_t PageSize()
+	{
+		return static_cast<size_t>(sysconf(_SC_PAGESIZE));
+	}
+
 	bool Protect(uint8_t *at, size_t size, int prot)
 	{
-		const uintptr_t page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+		const uintptr_t page = PageSize();
 		const uintptr_t start = reinterpret_cast<uintptr_t>(at) & ~(page - 1);
 		const uintptr_t end = (reinterpret_cast<uintptr_t>(at) + size + page - 1) & ~(page - 1);
 		return mprotect(reinterpret_cast<void *>(start), end - start, prot) == 0;
@@ -246,14 +257,14 @@ namespace
 	}
 
 	// rel32 jumps from libc must reach the relays.
-	uint8_t *AllocateNear(const void *target)
+	uint8_t *AllocateNear(const void *target, size_t size)
 	{
 		const uintptr_t base = reinterpret_cast<uintptr_t>(target) & ~uintptr_t(0xffff);
 		for (uintptr_t step = 0x10000; step < 0x70000000; step += 0x10000)
 		{
 			for (const uintptr_t hint : {base - step, base + step})
 			{
-				void *page = mmap(reinterpret_cast<void *>(hint), 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+				void *page = mmap(reinterpret_cast<void *>(hint), size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 				if (page == MAP_FAILED)
 				{
 					continue;
@@ -262,7 +273,7 @@ namespace
 				{
 					return static_cast<uint8_t *>(page);
 				}
-				munmap(page, 4096);
+				munmap(page, size);
 			}
 		}
 		return nullptr;
@@ -272,7 +283,7 @@ namespace
 	{
 		const char *library;
 		const char *name;
-		void *hook;
+		void *capture;
 		bool applied = false;
 		uint8_t *function = nullptr;
 		bool viaPadding = false;
@@ -284,15 +295,65 @@ namespace
 
 	// glibc before 2.34 has its own write in libpthread, which is what threaded programs call.
 	Patch g_patches[4] = {
-		{"libc.so.6", "write", reinterpret_cast<void *>(&HookWrite<0>)},
-		{"libc.so.6", "writev", reinterpret_cast<void *>(&HookWritev<1>)},
-		{"libpthread.so.0", "write", reinterpret_cast<void *>(&HookWrite<2>)},
-		{"libpthread.so.0", "writev", reinterpret_cast<void *>(&HookWritev<3>)},
+		{"libc.so.6", "write", reinterpret_cast<void *>(&CaptureWrite)},
+		{"libc.so.6", "writev", reinterpret_cast<void *>(&CaptureWritev)},
+		{"libpthread.so.0", "write", reinterpret_cast<void *>(&CaptureWrite)},
+		{"libpthread.so.0", "writev", reinterpret_cast<void *>(&CaptureWritev)},
 	};
-	// Never unmapped: a thread may still be running through a trampoline after the hooks are removed.
-	uint8_t *g_page = nullptr;
 
-	bool Prepare(Patch &patch, uint8_t *function, uint8_t *slot, void *&original, std::string &error)
+	struct Shared
+	{
+		std::atomic<int32_t> inside;    // threads in a capture
+		std::atomic<void *> capture[4]; // null once stopped
+	};
+
+	// Never unmapped: a write can block with a relay's return address on its stack long after Stop. Plugin code is only there while copying.
+	uint8_t *g_page = nullptr;
+	Shared *g_shared = nullptr;
+	constexpr size_t kSlot = 128; // relay, then the trampoline
+	constexpr size_t kTrampoline = 64;
+
+	void Put(uint8_t *&at, std::initializer_list<uint8_t> bytes)
+	{
+		for (uint8_t b : bytes)
+		{
+			*at++ = b;
+		}
+	}
+
+	void PutRel(uint8_t *&at, const void *target)
+	{
+		const int32_t rel = static_cast<int32_t>(reinterpret_cast<intptr_t>(target) - reinterpret_cast<intptr_t>(at + 4));
+		std::memcpy(at, &rel, sizeof(rel));
+		at += sizeof(rel);
+	}
+
+	// Entered by a jump from the start of write or writev, with its arguments in rdi, rsi, rdx and rsp % 16 == 8.
+	void EmitRelay(uint8_t *at, const uint8_t *trampoline, std::atomic<int32_t> *inside, std::atomic<void *> *capture)
+	{
+		Put(at, {0x83, 0xff, 0x02}); // cmp edi, 2
+		Put(at, {0x0f, 0x87});       // ja trampoline: other fds, negative ones too
+		PutRel(at, trampoline);
+		Put(at, {0x57, 0x56, 0x52}); // push rdi; push rsi; push rdx
+		Put(at, {0xe8});             // call trampoline: the real write
+		PutRel(at, trampoline);
+		Put(at, {0x5a, 0x5e, 0x5f}); // pop rdx; pop rsi; pop rdi
+		Put(at, {0x50});             // push rax
+		Put(at, {0x48, 0x89, 0xc1}); // mov rcx, rax
+		Put(at, {0xf0, 0xff, 0x05}); // lock inc dword [inside]: before reading capture, which Stop clears before waiting
+		PutRel(at, inside);
+		Put(at, {0x48, 0x8b, 0x05}); // mov rax, [capture]
+		PutRel(at, capture);
+		Put(at, {0x48, 0x85, 0xc0}); // test rax, rax
+		Put(at, {0x74, 0x02});       // jz +2
+		Put(at, {0xff, 0xd0});       // call rax
+		Put(at, {0xf0, 0xff, 0x0d}); // lock dec dword [inside]
+		PutRel(at, inside);
+		Put(at, {0x58}); // pop rax
+		Put(at, {0xc3}); // ret
+	}
+
+	bool Prepare(Patch &patch, int index, uint8_t *function, std::string &error)
 	{
 		char text[160];
 		Decoded d;
@@ -308,9 +369,10 @@ namespace
 			return false;
 		}
 
-		uint8_t *relay = slot;
-		uint8_t *trampoline = slot + 16;
-		Jump14(relay, patch.hook);
+		uint8_t *relay = g_page + kSlot * index;
+		uint8_t *trampoline = relay + kTrampoline;
+		g_shared->capture[index].store(patch.capture);
+		EmitRelay(relay, trampoline, &g_shared->inside, &g_shared->capture[index]);
 
 		uint8_t *moved = function + d.keep;
 		std::memcpy(trampoline, moved, d.len);
@@ -329,7 +391,6 @@ namespace
 			std::memcpy(trampoline + 2, &fixed32, sizeof(fixed32));
 		}
 		Jump14(trampoline + d.len, moved + d.len);
-		original = trampoline;
 
 		patch.function = function;
 		patch.viaPadding = d.len < 5;
@@ -355,24 +416,33 @@ namespace
 		return true;
 	}
 
+	// One aligned 8-byte store, for a thread that has just taken the short jump: the padding ends a 16-byte block.
+	void SetPadding(uint8_t *function, const uint8_t *bytes)
+	{
+		auto *word = reinterpret_cast<uint64_t *>(function - 8);
+		uint64_t value = __atomic_load_n(word, __ATOMIC_RELAXED);
+		std::memcpy(reinterpret_cast<uint8_t *>(&value) + 3, bytes, 5);
+		__atomic_store_n(word, value, __ATOMIC_RELAXED);
+	}
+
 	bool Apply(Patch &patch, std::string &error)
 	{
-		uint8_t *region = patch.function - 5;
-		if (!Protect(region, 21, PROT_READ | PROT_WRITE | PROT_EXEC))
+		uint8_t *region = patch.function - 8;
+		if (!Protect(region, 24, PROT_READ | PROT_WRITE | PROT_EXEC))
 		{
 			error = std::string("could not make ") + patch.name + " writable";
 			return false;
 		}
 		if (patch.viaPadding)
 		{
-			std::memcpy(patch.function - 5, patch.paddingPatched, 5);
+			SetPadding(patch.function, patch.paddingPatched);
 		}
 		const bool done = Exchange16(patch.function, patch.original, patch.patched);
 		if (!done && patch.viaPadding)
 		{
-			std::memcpy(patch.function - 5, patch.paddingOriginal, 5);
+			SetPadding(patch.function, patch.paddingOriginal);
 		}
-		Protect(region, 21, PROT_READ | PROT_EXEC);
+		Protect(region, 24, PROT_READ | PROT_EXEC);
 		if (!done)
 		{
 			error = std::string(patch.name) + " changed while being hooked";
@@ -382,16 +452,16 @@ namespace
 
 	void Remove(Patch &patch)
 	{
-		uint8_t *region = patch.function - 5;
-		if (!Protect(region, 21, PROT_READ | PROT_WRITE | PROT_EXEC))
+		uint8_t *region = patch.function - 8;
+		if (!Protect(region, 24, PROT_READ | PROT_WRITE | PROT_EXEC))
 		{
 			return;
 		}
 		if (Exchange16(patch.function, patch.patched, patch.original) && patch.viaPadding)
 		{
-			std::memcpy(patch.function - 5, patch.paddingOriginal, 5);
+			SetPadding(patch.function, patch.paddingOriginal);
 		}
-		Protect(region, 21, PROT_READ | PROT_EXEC);
+		Protect(region, 24, PROT_READ | PROT_EXEC);
 	}
 } // namespace
 
@@ -423,25 +493,39 @@ namespace stdout_capture
 			}
 		}
 
-		g_page = AllocateNear(targets[0]);
-		for (int i = 0; i < 4; i++)
+		const size_t page = PageSize();
+		g_page = AllocateNear(targets[0], 2 * page);
+		bool ready = g_page != nullptr;
+		for (int i = 0; ready && i < 4; i++)
 		{
-			if (!g_page || (targets[i] && !Near(g_page, targets[i])))
-			{
-				error = "no memory within 2 GB of libc";
-				return false;
-			}
+			ready = !targets[i] || Near(g_page, targets[i]);
 		}
-		for (int i = 0; i < 4; i++)
+		if (!ready)
 		{
-			if (targets[i] && !Prepare(g_patches[i], targets[i], g_page + 64 * i, g_originals[i], error))
-			{
-				return false;
-			}
+			error = "no memory within 2 GB of libc";
 		}
-		if (mprotect(g_page, 4096, PROT_READ | PROT_EXEC) != 0)
+		else
+		{
+			g_shared = new (g_page + page) Shared {};
+		}
+		for (int i = 0; ready && i < 4; i++)
+		{
+			ready = !targets[i] || Prepare(g_patches[i], i, targets[i], error);
+		}
+		if (ready && mprotect(g_page, page, PROT_READ | PROT_EXEC) != 0)
 		{
 			error = "could not make the trampolines executable";
+			ready = false;
+		}
+		// Nothing jumps to the page yet.
+		if (!ready)
+		{
+			if (g_page)
+			{
+				munmap(g_page, 2 * page);
+			}
+			g_page = nullptr;
+			g_shared = nullptr;
 			return false;
 		}
 
@@ -478,8 +562,12 @@ namespace stdout_capture
 			return;
 		}
 
-		// A thread still inside a hook would return into code about to be unloaded.
-		for (int i = 0; i < 1000 && g_inFlight.load(std::memory_order_relaxed) != 0; i++)
+		// A write already inside a relay still returns to it, and then skips the capture.
+		for (std::atomic<void *> &capture : g_shared->capture)
+		{
+			capture.store(nullptr);
+		}
+		for (int i = 0; i < 1000 && g_shared->inside.load() != 0; i++)
 		{
 			std::this_thread::sleep_for(std::chrono::milliseconds(1));
 		}
@@ -515,9 +603,9 @@ namespace stdout_capture
 
 namespace stdout_capture
 {
-	bool Start(std::string &error)
+	// Load turns capture_stdout off on Windows.
+	bool Start(std::string &)
 	{
-		error = "Linux only";
 		return false;
 	}
 

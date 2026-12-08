@@ -7,8 +7,6 @@
 
 #include <string>
 
-using secrets::IsSecretName;
-
 void CommandLog::Start(ICvar *cvar, IVEngineServer2 *engine, Commands commands, bool cvars)
 {
 	m_cvar = cvar;
@@ -56,7 +54,7 @@ KHook::Return<void> CommandLog::OnDispatch(ICvar *, ConCommandRef command, const
 	std::string line = args.GetCommandString();
 	for (int i = 0; i < args.ArgC(); i++)
 	{
-		if (IsSecretName(args.Arg(i)))
+		if (secrets::IsSecretName(args.Arg(i)))
 		{
 			line.clear();
 			for (int j = 0; j <= i; j++)
@@ -88,7 +86,7 @@ void CommandLog::OnCvarChanged(ConVarRefAbstract *ref, CSplitScreenSlot, const c
 		return;
 	}
 	const char *name = ref->GetName();
-	if (ref->IsFlagSet(FCVAR_PROTECTED) || IsSecretName(name))
+	if (ref->IsFlagSet(FCVAR_PROTECTED) || secrets::IsSecretName(name))
 	{
 		MMU_LOG_INFO("Cvar %s changed (value hidden)\n", name);
 		return;

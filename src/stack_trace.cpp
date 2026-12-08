@@ -3,6 +3,7 @@
 #ifdef __linux__
 
 #include <atomic>
+#include <cstdint>
 #include <cstring>
 #include <fcntl.h>
 #include <initializer_list>
@@ -24,6 +25,12 @@ namespace stack_trace
 			size_t name;
 		};
 
+		struct Range
+		{
+			uintptr_t start;
+			uintptr_t end;
+		};
+
 		// One trace at a time: a crash and a hang sample share these.
 		std::atomic_flag g_busy = ATOMIC_FLAG_INIT;
 		char g_read[4096];
@@ -33,8 +40,8 @@ namespace stack_trace
 		int g_moduleCount;
 		char g_names[65536];
 		size_t g_namesUsed;
-		Module g_spMapping;
-		Module g_fpMapping;
+		Range g_spMapping;
+		Range g_fpMapping;
 
 		uintptr_t ParseHex(const char *&p)
 		{
@@ -119,11 +126,11 @@ namespace stack_trace
 			}
 			if (sp >= start && sp < end)
 			{
-				g_spMapping = {start, end, 0, 0};
+				g_spMapping = {start, end};
 			}
 			if (fp >= start && fp < end)
 			{
-				g_fpMapping = {start, end, 0, 0};
+				g_fpMapping = {start, end};
 			}
 			if (exec && g_moduleCount < static_cast<int>(sizeof(g_modules) / sizeof(g_modules[0])))
 			{
@@ -212,7 +219,7 @@ namespace stack_trace
 			return false;
 		}
 
-		void Frame(int index, uintptr_t address, bool scanned, Text &out)
+		void Frame(int index, uintptr_t address, bool scanned, signals::Text &out)
 		{
 			out.Add("  #");
 			out.Dec(index);
@@ -233,47 +240,7 @@ namespace stack_trace
 		}
 	} // namespace
 
-	void Text::Add(const char *s)
-	{
-		while (*s && length + 1 < size)
-		{
-			data[length++] = *s++;
-		}
-		data[length] = '\0';
-	}
-
-	void Text::Dec(long long value)
-	{
-		char text[24];
-		int n = sizeof(text) - 1;
-		text[n] = '\0';
-		unsigned long long v = value < 0 ? 0ull - static_cast<unsigned long long>(value) : static_cast<unsigned long long>(value);
-		do
-		{
-			text[--n] = static_cast<char>('0' + v % 10);
-			v /= 10;
-		} while (v);
-		if (value < 0)
-		{
-			text[--n] = '-';
-		}
-		Add(text + n);
-	}
-
-	void Text::Hex(unsigned long long value)
-	{
-		char text[17];
-		int n = sizeof(text) - 1;
-		text[n] = '\0';
-		do
-		{
-			text[--n] = "0123456789abcdef"[value & 15];
-			value >>= 4;
-		} while (value);
-		Add(text + n);
-	}
-
-	void Describe(const void *ucontext, Text &out)
+	void Describe(const void *ucontext, signals::Text &out)
 	{
 		if (g_busy.test_and_set(std::memory_order_acquire))
 		{
@@ -364,30 +331,6 @@ namespace stack_trace
 		}
 
 		g_busy.clear(std::memory_order_release);
-	}
-
-	void ProcessName(int pid, Text &out)
-	{
-		char pathData[40];
-		Text path {pathData, sizeof(pathData)};
-		path.Add("/proc/");
-		path.Dec(pid);
-		path.Add("/comm");
-		const int fd = open(pathData, O_RDONLY | O_CLOEXEC);
-		if (fd < 0)
-		{
-			out.Add("?");
-			return;
-		}
-		char name[64];
-		const ssize_t n = read(fd, name, sizeof(name) - 1);
-		close(fd);
-		name[n > 0 ? n : 0] = '\0';
-		if (char *newline = std::strchr(name, '\n'))
-		{
-			*newline = '\0';
-		}
-		out.Add(name);
 	}
 } // namespace stack_trace
 

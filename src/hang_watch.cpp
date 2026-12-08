@@ -1,5 +1,6 @@
 #include "hang_watch.h"
 
+#include "signals.h"
 #include "stack_trace.h"
 #include "utils/log.h"
 
@@ -35,7 +36,7 @@ namespace
 		{
 			return;
 		}
-		stack_trace::Text text {g_sample, sizeof(g_sample)};
+		signals::Text text {g_sample, sizeof(g_sample)};
 		stack_trace::Describe(ucontext, text);
 		g_sampleLength = text.length;
 		g_sampleState.store(2);
@@ -51,11 +52,7 @@ namespace
 			{
 				continue;
 			}
-			struct sigaction action {};
-			action.sa_sigaction = &OnSample;
-			action.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
-			sigemptyset(&action.sa_mask);
-			if (sigaction(sig, &action, &g_previousSample) == 0)
+			if (signals::Install(sig, &OnSample, &g_previousSample))
 			{
 				g_sampleSignal = sig;
 				return;
@@ -72,7 +69,7 @@ namespace
 		// An unanswered sample may still be pending: its default action would end the process once delivered.
 		struct sigaction ignore {};
 		ignore.sa_handler = SIG_IGN;
-		sigaction(g_sampleSignal, g_unanswered ? &ignore : &g_previousSample, nullptr);
+		signals::Restore(g_sampleSignal, &OnSample, g_unanswered ? ignore : g_previousSample);
 		g_sampleSignal = 0;
 		g_unanswered = false;
 	}
@@ -112,6 +109,7 @@ void HangWatch::Start(int seconds)
 	InstallSampler();
 #endif
 	m_hook = new KHook::Function<void>(&SteamGameServer_RunCallbacks, this, nullptr, &HangWatch::OnRunCallbacks);
+	signals::StopSignalsBlocked blocked;
 	m_thread = std::thread(&HangWatch::Loop, this);
 }
 
@@ -154,7 +152,15 @@ void HangWatch::Loop()
 		const long long stall = m_lastStall.exchange(0, std::memory_order_relaxed);
 		if (stall)
 		{
-			MMU_LOG_INFO("The main thread runs again after %.1f s without a frame.\n", stall / 1000.0);
+			// A stall that ended before this thread saw it was never warned about.
+			if (stuck)
+			{
+				MMU_LOG_INFO("The main thread runs again after %.1f s without a frame.\n", stall / 1000.0);
+			}
+			else
+			{
+				MMU_LOG_WARN("The main thread ran no frame for %.1f s.\n", stall / 1000.0);
+			}
 			stuck = false;
 		}
 

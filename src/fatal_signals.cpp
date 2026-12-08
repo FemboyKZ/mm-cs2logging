@@ -3,15 +3,19 @@
 #ifdef __linux__
 
 #include "console_log.h"
+#include "signals.h"
 #include "stack_trace.h"
 #include "utils/log.h"
 
 #include <atomic>
+#include <chrono>
 #include <csignal>
 #include <cstddef>
 #include <cstring>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <sys/syscall.h>
+#include <thread>
 #include <unistd.h>
 
 namespace
@@ -40,7 +44,7 @@ namespace
 		char msg[1];
 	};
 
-	ConsoleLog *g_log = nullptr;
+	std::atomic<ConsoleLog *> g_log {nullptr};
 	AbortMsg **g_abortMsg = nullptr;
 	RegisterFn g_register = nullptr;
 	bool g_viaTier0[NSIG];
@@ -69,12 +73,22 @@ namespace
 		const long tid = syscall(SYS_gettid);
 		long idle = 0;
 		// One report at a time; a second crash, or one inside this report, goes on to the engine's handling.
-		if (!w || !g_log || !g_reporting.compare_exchange_strong(idle, tid))
+		if (!w || !g_reporting.compare_exchange_strong(idle, tid))
 		{
 			return;
 		}
+		// After g_reporting: Stop clears g_log, then waits for it.
+		ConsoleLog *log = g_log.load();
+		if (!log)
+		{
+			g_reporting.store(0);
+			return;
+		}
 
-		stack_trace::Text text {g_report, sizeof(g_report)};
+		// Before Describe: a fault there would end the process unflushed.
+		const int fd = log->FlushForSignal();
+
+		signals::Text text {g_report, sizeof(g_report)};
 		text.Add("---- ");
 		text.Add(w->name);
 		if (w->crash)
@@ -87,7 +101,7 @@ namespace
 			text.Add(" in thread ");
 			text.Dec(tid);
 			text.Add(" \"");
-			stack_trace::ProcessName(static_cast<int>(tid), text);
+			signals::ProcessName(static_cast<int>(tid), text);
 			text.Add(tid == getpid() ? "\" (main thread) ----\n" : "\" ----\n");
 			// From another process, a message here is left from an earlier, caught abort.
 			const AbortMsg *abortMsg = g_abortMsg ? *g_abortMsg : nullptr;
@@ -110,16 +124,16 @@ namespace
 				text.Add(" from pid ");
 				text.Dec(info->si_pid);
 				text.Add(" \"");
-				stack_trace::ProcessName(info->si_pid, text);
+				signals::ProcessName(info->si_pid, text);
 				text.Add("\"");
 			}
 			text.Add(", the server is being stopped ----\n");
 		}
 
-		const int fd = g_log->FlushForSignal();
 		if (fd >= 0)
 		{
 			(void)!write(fd, g_report, text.length);
+			close(fd);
 		}
 		// Past the stdout capture: the panel's console gets it too.
 		(void)!syscall(SYS_write, STDERR_FILENO, g_report, text.length);
@@ -141,20 +155,35 @@ namespace
 		}
 		Report(sig, info, ucontext);
 
-		if (previous.sa_flags & SA_SIGINFO)
-		{
-			previous.sa_sigaction(sig, info, ucontext);
-		}
-		else if (previous.sa_handler == SIG_DFL)
+		if (!(previous.sa_flags & SA_SIGINFO) && previous.sa_handler == SIG_DFL)
 		{
 			// Blocked until this handler returns, then the default action ends the process.
 			sigaction(sig, &previous, nullptr);
 			raise(sig);
+			return;
+		}
+		// As the kernel would run it: sa_mask, SA_NODEFER, SA_RESETHAND.
+		sigset_t mask = previous.sa_mask;
+		sigset_t old;
+		pthread_sigmask(SIG_BLOCK, &mask, &old);
+		sigemptyset(&mask);
+		sigaddset(&mask, sig);
+		pthread_sigmask((previous.sa_flags & SA_NODEFER) ? SIG_UNBLOCK : SIG_BLOCK, &mask, nullptr);
+		if (previous.sa_flags & SA_RESETHAND)
+		{
+			struct sigaction reset {};
+			reset.sa_handler = SIG_DFL;
+			sigaction(sig, &reset, nullptr);
+		}
+		if (previous.sa_flags & SA_SIGINFO)
+		{
+			previous.sa_sigaction(sig, info, ucontext);
 		}
 		else
 		{
 			previous.sa_handler(sig);
 		}
+		pthread_sigmask(SIG_SETMASK, &old, nullptr);
 	}
 
 	bool InTier0(const struct sigaction &action)
@@ -175,7 +204,7 @@ namespace fatal_signals
 {
 	void Start(ConsoleLog &log)
 	{
-		g_log = &log;
+		g_log.store(&log);
 		g_register = reinterpret_cast<RegisterFn>(dlsym(RTLD_DEFAULT, "Plat_RegisterSignalHandler"));
 		g_abortMsg = reinterpret_cast<AbortMsg **>(dlsym(RTLD_DEFAULT, "__abort_msg"));
 
@@ -206,11 +235,7 @@ namespace fatal_signals
 				g_register(w.sig, &OnTier0Signal, true);
 			}
 
-			struct sigaction action {};
-			action.sa_sigaction = &OnSignal;
-			action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
-			sigemptyset(&action.sa_mask);
-			g_own[w.sig] = sigaction(w.sig, &action, &g_previous[w.sig]) == 0;
+			g_own[w.sig] = signals::Install(w.sig, &OnSignal, &g_previous[w.sig]);
 		}
 		MMU_LOG_INFO("Crashes and stop signals are logged, %d of %d signals through tier0's handlers.\n", viaTier0,
 					 static_cast<int>(sizeof(kSignals) / sizeof(kSignals[0])));
@@ -227,12 +252,7 @@ namespace fatal_signals
 			}
 			if (g_own[w.sig])
 			{
-				struct sigaction current;
-				if (sigaction(w.sig, nullptr, &current) == 0 && (current.sa_flags & SA_SIGINFO) && current.sa_sigaction == &OnSignal)
-				{
-					sigaction(w.sig, &g_previous[w.sig], nullptr);
-				}
-				else
+				if (!signals::Restore(w.sig, &OnSignal, g_previous[w.sig]))
 				{
 					// Someone chained onto this handler: it stays, and would run unloaded code.
 					MMU_LOG_WARN("The %s handler was replaced and can't be removed, the server may crash on %s.\n", w.name, w.name);
@@ -247,7 +267,11 @@ namespace fatal_signals
 			sigaltstack(&off, nullptr);
 			g_altStackOurs = false;
 		}
-		g_log = nullptr;
+		g_log.store(nullptr);
+		for (int i = 0; i < 200 && g_reporting.load() != 0; i++)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
 	}
 } // namespace fatal_signals
 

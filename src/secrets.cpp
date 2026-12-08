@@ -26,17 +26,30 @@ namespace secrets
 			return found ? static_cast<const char *>(found) - text : size;
 		}
 
-		bool ContainsNoCase(const char *name, size_t length, const char *part)
+		bool IsSeparator(char c)
 		{
-			const size_t partLength = std::strlen(part);
-			for (size_t at = 0; at + partLength <= length; at++)
+			return c == '_' || c == '-';
+		}
+
+		// Case and _ or - ignored: "apikey" matches kz_api_key, "authkey" auth_key.
+		bool ContainsLoosely(const char *name, size_t length, const char *part)
+		{
+			for (size_t at = 0; at < length; at++)
 			{
-				size_t i = 0;
-				while (i < partLength && Lower(name[at + i]) == part[i])
+				const char *p = part;
+				for (size_t i = at; *p && i < length; i++)
 				{
-					i++;
+					if (IsSeparator(name[i]))
+					{
+						continue;
+					}
+					if (Lower(name[i]) != *p)
+					{
+						break;
+					}
+					p++;
 				}
-				if (i == partLength)
+				if (!*p)
 				{
 					return true;
 				}
@@ -51,9 +64,9 @@ namespace secrets
 
 		bool IsSecret(const char *name, size_t length)
 		{
-			for (const char *part : {"password", "token", "authkey", "apikey", "secret"})
+			for (const char *part : {"password", "token", "authkey", "apikey", "secret", "webhook"})
 			{
-				if (ContainsNoCase(name, length, part))
+				if (ContainsLoosely(name, length, part))
 				{
 					return true;
 				}
@@ -162,20 +175,26 @@ namespace secrets
 
 	void Redact(std::string &text)
 	{
+		bool hidden = false;
+		Scan(text.data(), text.size(), [&hidden](const char *data, size_t) { hidden |= data == kHidden; });
+		if (!hidden)
+		{
+			return;
+		}
 		std::string out;
 		out.reserve(text.size());
 		Scan(text.data(), text.size(), [&out](const char *data, size_t size) { out.append(data, size); });
 		text.swap(out);
 	}
 
-	void Redact(const char *text, size_t size, void (*write)(void *context, const char *data, size_t size), void *context)
+	void Redact(const char *text, size_t size, void (*sink)(void *context, const char *data, size_t size), void *context)
 	{
 		Scan(text, size,
 			 [&](const char *data, size_t length)
 			 {
 				 if (length)
 				 {
-					 write(context, data, length);
+					 sink(context, data, length);
 				 }
 			 });
 	}

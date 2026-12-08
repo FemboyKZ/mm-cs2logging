@@ -172,7 +172,8 @@ void SteamState::Start(std::function<void(const std::string &)> onSummary)
 	else if (server)
 	{
 		m_loggedOffSince = Plat_FloatTime();
-		MMU_LOG_WARN("Not logged on to Steam at load.\n");
+		// LAN servers never log on.
+		MMU_LOG_INFO("Not logged on to Steam at load.\n");
 	}
 	Publish();
 }
@@ -235,6 +236,7 @@ void SteamState::LoggedOff(const char *what, EResult result, bool steamRetrying)
 	if (first)
 	{
 		m_loggedOffSince = Plat_FloatTime();
+		m_secure = -1;
 	}
 	// Steam reports every failed attempt of its own retry loop.
 	else if (result == m_lastResult && steamRetrying == m_lastRetrying)

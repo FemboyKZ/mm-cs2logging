@@ -1,0 +1,227 @@
+#include "log_file.h"
+
+#include "utils/log.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstring>
+#include <ctime>
+#include <system_error>
+#include <tuple>
+#include <vector>
+
+#ifdef __linux__
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace fs = std::filesystem;
+
+namespace
+{
+	// A file ends at this share of the size cap, so a day of spam is in parts the cap can delete.
+	constexpr uint64_t kFileParts = 8;
+
+	int DayKey(const std::tm &tm)
+	{
+		return tm.tm_year * 400 + tm.tm_yday;
+	}
+} // namespace
+
+std::tm LocalTime(std::time_t t)
+{
+	std::tm tm {};
+#ifdef _WIN32
+	localtime_s(&tm, &t);
+#else
+	localtime_r(&t, &tm);
+#endif
+	return tm;
+}
+
+void LogFile::Configure(const fs::path &dir, int retentionDays, uint64_t maxBytes)
+{
+	m_dir = dir;
+	m_retentionDays = retentionDays;
+	m_maxBytes = maxBytes;
+}
+
+void LogFile::Write(const std::string &text, const std::string &header)
+{
+	if (m_file && DueToEnd())
+	{
+		Close();
+	}
+	// Also the retry after a file that could not be created.
+	const bool opened = !m_file;
+	int error = 0;
+	if (opened)
+	{
+		Open();
+		error = errno;
+		if (!m_file)
+		{
+			NoteWrite(text.size(), error);
+			return;
+		}
+		Purge();
+	}
+	std::string withHeader;
+	if (opened)
+	{
+		withHeader = header + text;
+	}
+	const std::string &out = opened ? withHeader : text;
+	const size_t count = std::fwrite(out.data(), 1, out.size(), m_file);
+	error = errno;
+	m_bytes += count;
+	NoteWrite(out.size() - count, error);
+}
+
+void LogFile::Close()
+{
+	if (m_file)
+	{
+#ifdef __linux__
+		m_fd.store(-1);
+#endif
+		std::fclose(m_file);
+		m_file = nullptr;
+	}
+}
+
+#ifdef __linux__
+int LogFile::Dup() const
+{
+	const int fd = m_fd.load();
+	return fd >= 0 ? dup(fd) : -1;
+}
+#endif
+
+bool LogFile::DueToEnd() const
+{
+	if (DayKey(LocalTime(std::time(nullptr))) != m_day || (m_maxBytes && m_bytes >= m_maxBytes / kFileParts))
+	{
+		return true;
+	}
+#ifdef __linux__
+	// Deleted from outside.
+	struct stat st;
+	if (fstat(fileno(m_file), &st) == 0 && st.st_nlink == 0)
+	{
+		return true;
+	}
+#endif
+	return false;
+}
+
+void LogFile::Open()
+{
+	const std::tm tm = LocalTime(std::time(nullptr));
+	char stem[64];
+	std::strftime(stem, sizeof(stem), "console_%Y-%m-%d_%H-%M-%S", &tm);
+	std::error_code ec;
+	fs::create_directories(m_dir, ec);
+	// A restart in the same second gets _1, _2, ...
+	for (int n = 0; n < 1000; n++)
+	{
+		m_path = m_dir / (stem + (n ? "_" + std::to_string(n) : std::string()) + ".log");
+		m_file = std::fopen(m_path.string().c_str(), "wbx");
+		if (m_file || errno != EEXIST)
+		{
+			break;
+		}
+	}
+	if (!m_file)
+	{
+		return;
+	}
+	m_day = DayKey(tm);
+	m_bytes = 0;
+	// Each batch is one write; a buffer would keep a failed write's data and save it once writing works again.
+	std::setvbuf(m_file, nullptr, _IONBF, 0);
+#ifdef __linux__
+	m_fd.store(fileno(m_file));
+#endif
+}
+
+void LogFile::NoteWrite(size_t lost, int error)
+{
+	if (lost)
+	{
+		m_lostBytes += lost;
+		if (!m_failing)
+		{
+			m_failing = true;
+			MMU_LOG_WARN("Could not save the console to %s: %s. Lines are dropped until it works again.\n", m_dir.string().c_str(),
+						 std::strerror(error));
+		}
+		return;
+	}
+	if (m_failing)
+	{
+		m_failing = false;
+		MMU_LOG_WARN("Saving the console again, %zu bytes were dropped.\n", m_lostBytes);
+		m_lostBytes = 0;
+	}
+}
+
+void LogFile::Purge()
+{
+	const auto cutoff = fs::file_time_type::clock::now() - std::chrono::hours(24 * m_retentionDays);
+	std::vector<std::tuple<fs::file_time_type, fs::path, uintmax_t>> kept;
+	std::error_code ec;
+	// increment(ec): operator++ throws.
+	for (fs::directory_iterator it(m_dir, ec), end; !ec && it != end; it.increment(ec))
+	{
+		const fs::directory_entry &entry = *it;
+		const std::string name = entry.path().filename().string();
+		if (name.rfind("console_", 0) != 0 || entry.path().extension() != ".log" || entry.path() == m_path)
+		{
+			continue;
+		}
+		std::error_code ec2;
+		if (!entry.is_regular_file(ec2))
+		{
+			continue;
+		}
+		const auto written = entry.last_write_time(ec2);
+		if (ec2)
+		{
+			continue;
+		}
+		if (m_retentionDays > 0 && written < cutoff)
+		{
+			fs::remove(entry.path(), ec2);
+			continue;
+		}
+		const uintmax_t size = entry.file_size(ec2);
+		kept.emplace_back(written, entry.path(), ec2 ? 0 : size);
+	}
+	if (!m_maxBytes)
+	{
+		return;
+	}
+
+	// By last write: names repeat out of order in a DST hour.
+	std::sort(kept.begin(), kept.end());
+	uintmax_t total = 0;
+	for (const auto &file : kept)
+	{
+		total += std::get<2>(file);
+	}
+	// The open file may still grow to its share of the cap.
+	for (const auto &file : kept)
+	{
+		if (total <= m_maxBytes - m_maxBytes / kFileParts)
+		{
+			break;
+		}
+		std::error_code ec2;
+		if (fs::remove(std::get<1>(file), ec2))
+		{
+			total -= std::get<2>(file);
+		}
+	}
+}

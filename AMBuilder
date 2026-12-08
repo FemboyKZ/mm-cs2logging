@@ -1,4 +1,4 @@
-# vim: set sts=2 ts=8 sw=2 tw=99 et ft=python:
+# vim: set sts=4 ts=8 sw=4 tw=99 et ft=python:
 import os
 
 for sdk_target in MMSPlugin.sdk_targets:
@@ -12,6 +12,7 @@ for sdk_target in MMSPlugin.sdk_targets:
     binary.sources += [
         "src/cs2logging.cpp",
         "src/console_log.cpp",
+        "src/log_file.cpp",
         "src/stdout_capture.cpp",
         "src/steam_state.cpp",
         "src/stack_trace.cpp",
@@ -19,6 +20,7 @@ for sdk_target in MMSPlugin.sdk_targets:
         "src/hang_watch.cpp",
         "src/command_log.cpp",
         "src/secrets.cpp",
+        "src/signals.cpp",
         "mm-utils/utils/log.cpp",
     ]
 

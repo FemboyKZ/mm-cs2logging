@@ -5,7 +5,7 @@
     "description": "Saves the server console to log files.",
     "author": "jvnipers",
     "url": "https://github.com/FemboyKZ/mm-cs2logging",
-    "log_tag": "CS2LOGGING",
+    "log_tag": "CS2Logging",
     "license": "GPL-3.0",
     "version": "{{git-describe}}"
 }
