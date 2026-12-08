@@ -7,6 +7,8 @@ namespace secrets
 {
 	// A command, cvar or launch parameter whose value must not reach the log.
 	bool IsSecretName(const char *name);
+	// For protected cvars the patterns miss.
+	void AddSecretName(const char *name);
 
 	// Hides secret values in console text: launch parameters, cvar printouts and the engine's logon token line.
 	void Redact(std::string &text);

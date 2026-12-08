@@ -1,7 +1,5 @@
 #include "fatal_signals.h"
 
-#ifdef __linux__
-
 #include "console_log.h"
 #include "signals.h"
 #include "stack_trace.h"
@@ -9,14 +7,72 @@
 
 #include <atomic>
 #include <chrono>
+#include <thread>
+
+#ifdef __linux__
 #include <csignal>
 #include <cstddef>
 #include <cstring>
 #include <dlfcn.h>
-#include <pthread.h>
 #include <sys/syscall.h>
-#include <thread>
 #include <unistd.h>
+#else
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include <khook.hpp>
+#endif
+
+namespace
+{
+	std::atomic<ConsoleLog *> g_log {nullptr};
+	std::atomic<unsigned long> g_reporting {0};
+	char g_report[16384];
+
+	// One report at a time; a second crash, or one inside this report, goes on to the engine's handling.
+	ConsoleLog *Begin(unsigned long thread)
+	{
+		unsigned long idle = 0;
+		if (!g_reporting.compare_exchange_strong(idle, thread))
+		{
+			return nullptr;
+		}
+		// After g_reporting: Stop clears g_log, then waits for it.
+		ConsoleLog *log = g_log.load();
+		if (!log)
+		{
+			g_reporting.store(0);
+		}
+		return log;
+	}
+
+	void Finish(signals::RawFile file, const signals::Text &text)
+	{
+		if (file != signals::kNoFile)
+		{
+			signals::WriteRaw(file, text.data, text.length);
+			signals::CloseRaw(file);
+		}
+		// Past the stdout capture: the panel's console gets it too.
+		const signals::RawFile err = signals::StdErr();
+		if (err != signals::kNoFile)
+		{
+			signals::WriteRaw(err, text.data, text.length);
+		}
+		g_reporting.store(0);
+	}
+
+	void EndReports()
+	{
+		g_log.store(nullptr);
+		for (int i = 0; i < 200 && g_reporting.load() != 0; i++)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
+	}
+} // namespace
+
+#ifdef __linux__
 
 namespace
 {
@@ -44,14 +100,11 @@ namespace
 		char msg[1];
 	};
 
-	std::atomic<ConsoleLog *> g_log {nullptr};
 	AbortMsg **g_abortMsg = nullptr;
 	RegisterFn g_register = nullptr;
 	bool g_viaTier0[NSIG];
 	bool g_own[NSIG];
 	struct sigaction g_previous[NSIG];
-	std::atomic<long> g_reporting {0};
-	char g_report[16384];
 	char g_altStack[65536];
 	bool g_altStackOurs = false;
 
@@ -71,22 +124,14 @@ namespace
 	{
 		const Watched *w = Find(sig);
 		const long tid = syscall(SYS_gettid);
-		long idle = 0;
-		// One report at a time; a second crash, or one inside this report, goes on to the engine's handling.
-		if (!w || !g_reporting.compare_exchange_strong(idle, tid))
-		{
-			return;
-		}
-		// After g_reporting: Stop clears g_log, then waits for it.
-		ConsoleLog *log = g_log.load();
+		ConsoleLog *log = w ? Begin(static_cast<unsigned long>(tid)) : nullptr;
 		if (!log)
 		{
-			g_reporting.store(0);
 			return;
 		}
 
 		// Before Describe: a fault there would end the process unflushed.
-		const int fd = log->FlushForSignal();
+		const signals::RawFile file = log->FlushForSignal();
 
 		signals::Text text {g_report, sizeof(g_report)};
 		text.Add("---- ");
@@ -129,15 +174,7 @@ namespace
 			}
 			text.Add(", the server is being stopped ----\n");
 		}
-
-		if (fd >= 0)
-		{
-			(void)!write(fd, g_report, text.length);
-			close(fd);
-		}
-		// Past the stdout capture: the panel's console gets it too.
-		(void)!syscall(SYS_write, STDERR_FILENO, g_report, text.length);
-		g_reporting.store(0);
+		Finish(file, text);
 	}
 
 	bool OnTier0Signal(int sig, siginfo_t *info, void *ucontext, void *)
@@ -206,7 +243,8 @@ namespace
 	}
 
 	// AcceleratorCS2's Breakpad installs itself again every frame, and never calls the handler it replaced after a dump.
-	std::thread g_watch;
+	// Not static: exit() without Unload would destroy it joinable.
+	std::thread *g_watch = nullptr;
 	std::atomic<bool> g_watchStop {false};
 
 	const Watched *TakenOver(const char *&module)
@@ -230,22 +268,16 @@ namespace
 
 	void Watch()
 	{
-		bool warned = false;
 		for (int tick = 1; !g_watchStop.load(); tick++)
 		{
 			std::this_thread::sleep_for(std::chrono::milliseconds(100));
-			if (tick % 10)
-			{
-				continue;
-			}
 			const char *module = nullptr;
-			const Watched *taken = TakenOver(module);
-			if (taken && !warned)
+			if (const Watched *taken = tick % 10 ? nullptr : TakenOver(module))
 			{
 				MMU_LOG_WARN("Another crash handler (%s) took %s over, the crashes it handles are not in this log.\n", module ? module : "unknown",
 							 taken->name);
+				return;
 			}
-			warned = taken != nullptr;
 		}
 	}
 } // namespace
@@ -291,15 +323,17 @@ namespace fatal_signals
 					 static_cast<int>(sizeof(kSignals) / sizeof(kSignals[0])));
 		g_watchStop.store(false);
 		signals::StopSignalsBlocked blocked;
-		g_watch = std::thread(&Watch);
+		g_watch = new std::thread(&Watch);
 	}
 
 	void Stop()
 	{
-		if (g_watch.joinable())
+		if (g_watch)
 		{
 			g_watchStop.store(true);
-			g_watch.join();
+			g_watch->join();
+			delete g_watch;
+			g_watch = nullptr;
 		}
 		for (const Watched &w : kSignals)
 		{
@@ -325,29 +359,11 @@ namespace fatal_signals
 			sigaltstack(&off, nullptr);
 			g_altStackOurs = false;
 		}
-		g_log.store(nullptr);
-		for (int i = 0; i < 200 && g_reporting.load() != 0; i++)
-		{
-			std::this_thread::sleep_for(std::chrono::milliseconds(10));
-		}
+		EndReports();
 	}
 } // namespace fatal_signals
 
 #else
-
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-
-#include "console_log.h"
-#include "signals.h"
-#include "stack_trace.h"
-#include "utils/log.h"
-
-#include <khook.hpp>
-
-#include <atomic>
-#include <chrono>
-#include <thread>
 
 namespace
 {
@@ -374,12 +390,9 @@ namespace
 		{0xE06D7363, "C++ exception"},
 	};
 
-	std::atomic<ConsoleLog *> g_log {nullptr};
 	MiniDumpHook *g_hook = nullptr;
 	bool g_consoleHandler = false;
 	DWORD g_mainThread = 0;
-	std::atomic<DWORD> g_reporting {0};
-	char g_report[16384];
 	// tier0 may pass one exception twice.
 	const void *g_lastAddress = nullptr;
 	DWORD g_lastCode = 0;
@@ -419,45 +432,12 @@ namespace
 		text.Hex(code);
 	}
 
-	// One report at a time; a second crash, or one inside this report, goes on to the engine's handling.
-	ConsoleLog *Begin()
-	{
-		DWORD idle = 0;
-		if (!g_reporting.compare_exchange_strong(idle, GetCurrentThreadId()))
-		{
-			return nullptr;
-		}
-		// After g_reporting: Stop clears g_log, then waits for it.
-		ConsoleLog *log = g_log.load();
-		if (!log)
-		{
-			g_reporting.store(0);
-		}
-		return log;
-	}
-
-	void Finish(signals::RawFile file, const signals::Text &text)
-	{
-		if (file != signals::kNoFile)
-		{
-			signals::WriteRaw(file, text.data, text.length);
-			signals::CloseRaw(file);
-		}
-		// Past the stdout capture: the panel's console gets it too.
-		const HANDLE error = GetStdHandle(STD_ERROR_HANDLE);
-		if (error && error != INVALID_HANDLE_VALUE)
-		{
-			signals::WriteRaw(error, text.data, text.length);
-		}
-		g_reporting.store(0);
-	}
-
 	void Report(const EXCEPTION_POINTERS &pointers)
 	{
 		const EXCEPTION_RECORD &record = *pointers.ExceptionRecord;
 		const DWORD code = t_record == &record ? t_code : record.ExceptionCode;
 		const DWORD self = GetCurrentThreadId();
-		ConsoleLog *log = Begin();
+		ConsoleLog *log = Begin(self);
 		if (!log)
 		{
 			return;
@@ -517,7 +497,7 @@ namespace
 	// Runs before tier0's and engine2's handlers.
 	BOOL WINAPI OnConsoleEvent(DWORD type)
 	{
-		ConsoleLog *log = Begin();
+		ConsoleLog *log = Begin(GetCurrentThreadId());
 		if (!log)
 		{
 			return FALSE;
@@ -583,17 +563,14 @@ namespace fatal_signals
 			SetConsoleCtrlHandler(&OnConsoleEvent, FALSE);
 			g_consoleHandler = false;
 		}
+		// Before the hook goes: a report under way finishes in it.
+		EndReports();
 		delete g_hook;
+		g_hook = nullptr;
 		if (g_firstSeen)
 		{
 			RemoveVectoredExceptionHandler(g_firstSeen);
 			g_firstSeen = nullptr;
-		}
-		g_hook = nullptr;
-		g_log.store(nullptr);
-		for (int i = 0; i < 200 && g_reporting.load() != 0; i++)
-		{
-			std::this_thread::sleep_for(std::chrono::milliseconds(10));
 		}
 	}
 } // namespace fatal_signals

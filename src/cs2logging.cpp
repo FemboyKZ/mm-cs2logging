@@ -95,22 +95,18 @@ namespace
 		}
 		if (key == "log_commands")
 		{
-			if (value == "off")
+			// In CommandLog::Commands' order.
+			constexpr const char *kNames[] = {"off", "server", "all"};
+			for (int i = 0; i < 3; i++)
 			{
-				config->logCommands = CommandLog::Commands::Off;
+				if (value == kNames[i])
+				{
+					config->logCommands = static_cast<CommandLog::Commands>(i);
+					return;
+				}
 			}
-			else if (value == "server")
-			{
-				config->logCommands = CommandLog::Commands::Server;
-			}
-			else if (value == "all")
-			{
-				config->logCommands = CommandLog::Commands::All;
-			}
-			else
-			{
-				MMU_LOG_WARN("core.cfg: log_commands \"%s\" is not off, server or all, keeping the previous value.\n", value.c_str());
-			}
+			MMU_LOG_WARN("core.cfg: log_commands \"%s\" is not off, server or all, keeping %s.\n", value.c_str(),
+						 kNames[static_cast<int>(config->logCommands)]);
 			return;
 		}
 		if (key == "retention_days")
@@ -148,7 +144,7 @@ bool CS2LoggingPlugin::Load(PluginId id, ISmmAPI *ismm, char *error, size_t maxl
 	}
 	else if (!kv::LoadFile(configPath.string(), OnConfigKey, &config))
 	{
-		MMU_LOG_WARN("cfg/cs2logging/core.cfg does not start with a \"cs2logging\" { } section, using the defaults.\n");
+		MMU_LOG_WARN("cfg/cs2logging/core.cfg could not be read to its end, the keys not read keep their defaults.\n");
 	}
 
 	g_ConsoleLog = new ConsoleLog;

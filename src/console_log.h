@@ -46,6 +46,16 @@ private:
 		std::string text;
 	};
 
+	// A flush on the thread holding m_mutex must not touch the queue.
+	struct Locked
+	{
+		explicit Locked(ConsoleLog &log);
+		~Locked();
+
+		ConsoleLog &log;
+		std::unique_lock<std::mutex> lock;
+	};
+
 	void WriterLoop();
 	bool FlushAsked() const;
 	void CollectStdout(std::vector<std::string> &tier0Lines, bool final, std::string &batch);
@@ -55,9 +65,11 @@ private:
 
 	// Log() runs inside tier0's logging lock on any thread, so it only appends.
 	std::mutex m_mutex;
+	std::atomic<std::thread::id> m_owner {};
 	bool m_collectTier0Lines = false;
 	std::condition_variable m_wake;
 	std::string m_pending;
+	size_t m_droppedBytes = 0;
 	bool m_atLineStart = true;
 	bool m_stop = false;
 	std::string m_fileHeader;
@@ -65,7 +77,6 @@ private:
 	std::vector<std::string> m_tier0Lines;
 	std::atomic<unsigned> m_flushWanted {0};
 	std::atomic<unsigned> m_flushDone {0};
-	std::atomic<signals::RawFile> m_signalFile {signals::kNoFile};
 
 	// Writer thread only.
 	std::thread m_writer;

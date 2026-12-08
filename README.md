@@ -10,7 +10,7 @@ Metamod: Source plugin that saves the CS2 server console to log files, for hosts
 - **Crashes**: the crashing thread's stack, and glibc's error message on Linux.
 - **Stops and stalls**: stop signals with their sender (console events on Windows), main thread stalls with its stack.
 - **Commands and cvars**: commands, with the player's SteamID for players' commands; cvar changes with old and new values.
-- **Secrets hidden**: passwords, tokens, API keys, webhooks and `sv_setsteamaccount`, including in the startup command line.
+- **Secrets hidden**: the values of launch parameters, cvars and command arguments named like a password, token, API key, secret or webhook, of protected cvars and of `sv_setsteamaccount`, including in the startup command line and the engine's rcon lines.
 
 ## Usage
 
@@ -65,16 +65,18 @@ On Windows a report starts with the exception, as in `---- EXCEPTION_ACCESS_VIOL
 ### Limits
 
 - **History**: only the lines the engine kept before the plugin loaded, up to the limit shown in the file's first line.
-- **stdout/stderr**: lines arrive about 0.5 s late; a crash or stop still saves them, `SIGKILL`, `taskkill /F` and the OOM killer don't.
+- **stdout/stderr**: lines arrive about 0.5 s late; a crash or stop still saves them, `SIGKILL`, `taskkill /F`, the OOM killer and a Windows server's own exit don't.
   Linux: glibc 2.31, 2.36 and 2.41 only, and raw `syscall` output is missed. Windows: writes that skip a module's imports (`NtWriteFile`, kernelbase's own `WriteFile`) are missed.
 - **Crashes**: best effort.
   Linux: a stack overflow off the main thread is missed, and a crash handler that keeps reinstalling itself (AcceleratorCS2) takes crashes over; the console warns once.
   Windows: fast fails (`abort()`, `std::terminate`, stack buffer overruns) skip every handler, and frames past hooks or .NET come from a stack scan.
 - **Stops**: on Windows, Ctrl+C and Ctrl+Break are logged but the server ignores them; closing the console window stops it.
-- **Stalls**: counted from when the Steam game server starts.
+- **Stalls**: counted from when the Steam game server starts. On Linux the stack is read with a signal, which a call the stuck thread waits in may see as `EINTR`.
 - **Commands**: the console, rcon, cfg files and plugins look the same, so every map load logs its cfg files' commands.
+- **Cvars**: a cvar that changes more than 10 times a second is left out until it slows down; the file says how many changes were skipped.
+- **Secrets**: a secret in any other form, such as a URL or `password: x` in a plugin's own message, is saved as printed.
 - **Filtered lines**: what a console filter such as CleanerCS2 hides is not in the file either.
-- **Write errors**: lines are dropped while writing fails; the console warns once and the file notes how much was lost.
+- **Write errors**: lines are dropped while writing fails, or past 32 MB queued while a write hangs; the console warns once and the file notes how much was lost.
 
 ## Building
 

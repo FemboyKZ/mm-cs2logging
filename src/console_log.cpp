@@ -22,6 +22,7 @@ namespace
 	constexpr auto kSeen = std::chrono::seconds(60);
 	constexpr size_t kSeenMax = 50000;
 	constexpr auto kPartial = std::chrono::seconds(2);
+	constexpr size_t kMaxPending = 32 << 20;
 
 	std::string HeaderLine(const std::string &header)
 	{
@@ -60,6 +61,16 @@ namespace
 	}
 } // namespace
 
+ConsoleLog::Locked::Locked(ConsoleLog &log) : log(log), lock(log.m_mutex)
+{
+	log.m_owner.store(std::this_thread::get_id());
+}
+
+ConsoleLog::Locked::~Locked()
+{
+	log.m_owner.store(std::thread::id());
+}
+
 void ConsoleLog::Start(const fs::path &dir, int retentionDays, uint64_t maxBytes, bool captureStdout)
 {
 	m_file.Configure(dir, retentionDays, maxBytes);
@@ -86,7 +97,7 @@ void ConsoleLog::Start(const fs::path &dir, int retentionDays, uint64_t maxBytes
 	head += "---- live ----\n";
 
 	{
-		std::lock_guard<std::mutex> lock(m_mutex);
+		Locked locked(*this);
 		m_pending.insert(0, head);
 		m_stop = false;
 	}
@@ -97,7 +108,7 @@ void ConsoleLog::Start(const fs::path &dir, int retentionDays, uint64_t maxBytes
 	{
 		m_capturing = false;
 		{
-			std::lock_guard<std::mutex> lock(m_mutex);
+			Locked locked(*this);
 			m_collectTier0Lines = false;
 			m_tier0Line.clear();
 			m_tier0Lines.clear();
@@ -121,7 +132,7 @@ void ConsoleLog::Stop()
 		stdout_capture::Stop();
 	}
 	{
-		std::lock_guard<std::mutex> lock(m_mutex);
+		Locked locked(*this);
 		m_stop = true;
 	}
 	m_wake.notify_one();
@@ -142,13 +153,13 @@ signals::RawFile ConsoleLog::FlushForSignal()
 		}
 		if (static_cast<int>(m_flushDone.load() - wanted) >= 0)
 		{
-			return m_signalFile.exchange(signals::kNoFile);
+			return m_file.Dup();
 		}
 	}
 
 	// The writer is this thread, stuck or gone.
 	const signals::RawFile file = m_file.Dup();
-	if (file == signals::kNoFile)
+	if (file == signals::kNoFile || m_owner.load() == std::this_thread::get_id())
 	{
 		return file;
 	}
@@ -187,7 +198,12 @@ void ConsoleLog::Log(const LoggingContext_t *pContext, const tchar *pMessage)
 	// Outside the lock: localtime locks too.
 	const std::string stamp = Timestamp(std::chrono::system_clock::now());
 
-	std::lock_guard<std::mutex> lock(m_mutex);
+	Locked locked(*this);
+	if (m_pending.size() >= kMaxPending)
+	{
+		m_droppedBytes += std::strlen(pMessage);
+		return;
+	}
 	for (const char *p = pMessage; *p;)
 	{
 		if (m_atLineStart)
@@ -227,7 +243,7 @@ void ConsoleLog::Log(const LoggingContext_t *pContext, const tchar *pMessage)
 
 void ConsoleLog::SetFileHeader(const std::string &line)
 {
-	std::lock_guard<std::mutex> lock(m_mutex);
+	Locked locked(*this);
 	m_fileHeader = line;
 }
 
@@ -246,11 +262,15 @@ void ConsoleLog::WriterLoop()
 		bool stop;
 		bool flush;
 		unsigned flushWanted;
+		size_t dropped;
 		{
-			std::unique_lock<std::mutex> lock(m_mutex);
+			Locked locked(*this);
 			// Neither the hooks nor a signal handler can wake this thread, so it polls.
-			m_wake.wait_for(lock, kDrainInterval, [this] { return m_stop || (!m_capturing && !m_pending.empty()) || FlushAsked(); });
+			m_wake.wait_for(locked.lock, kDrainInterval, [this] { return m_stop || FlushAsked(); });
+			m_owner.store(std::this_thread::get_id());
 			batch.swap(m_pending);
+			dropped = m_droppedBytes;
+			m_droppedBytes = 0;
 			tier0Lines.swap(m_tier0Lines);
 			header = HeaderLine(m_fileHeader);
 			stop = m_stop;
@@ -263,6 +283,11 @@ void ConsoleLog::WriterLoop()
 			CollectStdout(tier0Lines, stop || flush, batch);
 		}
 		tier0Lines.clear();
+		if (dropped)
+		{
+			batch += Timestamp(std::chrono::system_clock::now()) + "[CS2Logging] " + std::to_string(dropped)
+					 + " bytes of console output could not be saved, saving fell behind\n";
+		}
 
 		if (!batch.empty())
 		{
@@ -273,11 +298,6 @@ void ConsoleLog::WriterLoop()
 		}
 		if (flush)
 		{
-			const signals::RawFile old = m_signalFile.exchange(m_file.Dup());
-			if (old != signals::kNoFile)
-			{
-				signals::CloseRaw(old);
-			}
 			m_flushDone.store(flushWanted);
 		}
 

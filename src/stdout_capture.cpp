@@ -804,32 +804,59 @@ namespace
 		return g_page + kSlot * patch;
 	}
 
-	void PatchModule(uint8_t *base)
+	void PatchSlots(void **slot)
 	{
-		const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
-		const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(base + dos->e_lfanew);
-		const IMAGE_DATA_DIRECTORY &dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-		if (!dir.VirtualAddress)
+		for (; *slot; slot++)
 		{
-			return;
-		}
-		for (auto *import = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR *>(base + dir.VirtualAddress); import->Name; import++)
-		{
-			for (auto **slot = reinterpret_cast<void **>(base + import->FirstThunk); *slot; slot++)
+			for (int i = 0; i < 3; i++)
 			{
-				for (int i = 0; i < 3; i++)
+				if (*slot == g_shared->real[i] && g_slotCount < sizeof(g_slots) / sizeof(g_slots[0]))
 				{
-					if (*slot == g_shared->real[i] && g_slotCount < sizeof(g_slots) / sizeof(g_slots[0]))
+					SetSlot(slot, g_shared->real[i], Relay(i));
+					if (*slot == Relay(i))
 					{
-						SetSlot(slot, g_shared->real[i], Relay(i));
-						if (*slot == Relay(i))
-						{
-							g_slots[g_slotCount++] = {slot, i};
-						}
+						g_slots[g_slotCount++] = {slot, i};
 					}
 				}
 			}
 		}
+	}
+
+	void PatchModule(uint8_t *base)
+	{
+		const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+		const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(base + dos->e_lfanew);
+		const IMAGE_DATA_DIRECTORY &imports = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+		for (auto *import = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR *>(base + imports.VirtualAddress); imports.VirtualAddress && import->Name;
+			 import++)
+		{
+			PatchSlots(reinterpret_cast<void **>(base + import->FirstThunk));
+		}
+		// Filled on first call: a later rescan finds them.
+		const IMAGE_DATA_DIRECTORY &delayed = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT];
+		for (auto *import = reinterpret_cast<const IMAGE_DELAYLOAD_DESCRIPTOR *>(base + delayed.VirtualAddress);
+			 delayed.VirtualAddress && import->DllNameRVA; import++)
+		{
+			PatchSlots(reinterpret_cast<void **>(base + import->ImportAddressTableRVA));
+		}
+	}
+
+	void PruneSlots()
+	{
+		size_t kept = 0;
+		for (size_t i = 0; i < g_slotCount; i++)
+		{
+			HMODULE held;
+			if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(g_slots[i].at), &held))
+			{
+				if (*g_slots[i].at == Relay(g_slots[i].patch))
+				{
+					g_slots[kept++] = g_slots[i];
+				}
+				FreeLibrary(held);
+			}
+		}
+		g_slotCount = kept;
 	}
 
 	// Held while scanned, so none unloads under it.
@@ -839,6 +866,10 @@ namespace
 		if (!g_running)
 		{
 			return;
+		}
+		if (g_slotCount == sizeof(g_slots) / sizeof(g_slots[0]))
+		{
+			PruneSlots();
 		}
 		HMODULE modules[1024];
 		DWORD needed = 0;

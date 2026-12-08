@@ -157,6 +157,11 @@ namespace
 void SteamState::Start(std::function<void(const std::string &)> onSummary)
 {
 	m_onSummary = std::move(onSummary);
+	// The plugin's instance outlives Unload.
+	m_loggedOffSince = 0.0;
+	m_lastResult = k_EResultOK;
+	m_lastRetrying = false;
+	m_secure = -1;
 	m_cbConnected.Register(this, &SteamState::OnConnected);
 	m_cbDisconnected.Register(this, &SteamState::OnDisconnected);
 	m_cbConnectFailure.Register(this, &SteamState::OnConnectFailure);

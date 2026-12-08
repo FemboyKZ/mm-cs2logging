@@ -1,14 +1,19 @@
 #include "stack_trace.h"
 
-#ifdef __linux__
-
 #include <atomic>
 #include <cstdint>
 #include <cstring>
-#include <fcntl.h>
 #include <initializer_list>
+
+#ifdef __linux__
+#include <fcntl.h>
 #include <ucontext.h>
 #include <unistd.h>
+#else
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <winternl.h>
+#endif
 
 namespace stack_trace
 {
@@ -17,6 +22,64 @@ namespace stack_trace
 		constexpr int kMaxFrames = 48;
 		constexpr uintptr_t kMaxScan = 4096;
 
+		// One trace at a time: a crash and a hang sample share the buffers.
+		std::atomic_flag g_busy = ATOMIC_FLAG_INIT;
+
+		bool Lock(signals::Text &out)
+		{
+			if (g_busy.test_and_set(std::memory_order_acquire))
+			{
+				out.Add("  (no stack trace, another one is being taken)\n");
+				return false;
+			}
+			return true;
+		}
+
+		void Unlock()
+		{
+			g_busy.clear(std::memory_order_release);
+		}
+
+		bool IndirectCallBefore(const unsigned char *p, uintptr_t room)
+		{
+			for (int length : {2, 3, 6, 7})
+			{
+				if (room >= static_cast<uintptr_t>(length) && p[-length] == 0xFF && (p[-length + 1] & 0x38) == 0x10)
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
+		void AddFrame(int index, const char *module, uintptr_t offset, uintptr_t address, bool scanned, signals::Text &out)
+		{
+			out.Add("  #");
+			out.Dec(index);
+			out.Add(" ");
+			if (module)
+			{
+				out.Add(module);
+				out.Add("+0x");
+				out.Hex(offset);
+			}
+			else
+			{
+				out.Add("0x");
+				out.Hex(address);
+				out.Add(" (not in a module)");
+			}
+			out.Add(scanned ? " (stack scan)\n" : "\n");
+		}
+	} // namespace
+} // namespace stack_trace
+
+#ifdef __linux__
+
+namespace stack_trace
+{
+	namespace
+	{
 		struct Module
 		{
 			uintptr_t start;
@@ -31,8 +94,6 @@ namespace stack_trace
 			uintptr_t end;
 		};
 
-		// One trace at a time: a crash and a hang sample share these.
-		std::atomic_flag g_busy = ATOMIC_FLAG_INIT;
 		char g_read[4096];
 		char g_line[512];
 		char g_basePath[384];
@@ -205,46 +266,20 @@ namespace stack_trace
 		{
 			const auto *p = reinterpret_cast<const unsigned char *>(address);
 			const uintptr_t room = address - m.start;
-			if (room >= 5 && p[-5] == 0xE8)
-			{
-				return true;
-			}
-			for (int length : {2, 3, 6, 7})
-			{
-				if (room >= static_cast<uintptr_t>(length) && p[-length] == 0xFF && (p[-length + 1] & 0x38) == 0x10)
-				{
-					return true;
-				}
-			}
-			return false;
+			return (room >= 5 && p[-5] == 0xE8) || IndirectCallBefore(p, room);
 		}
 
 		void Frame(int index, uintptr_t address, bool scanned, signals::Text &out)
 		{
-			out.Add("  #");
-			out.Dec(index);
-			out.Add(" ");
-			if (const Module *m = FindModule(address))
-			{
-				out.Add(g_names + m->name);
-				out.Add("+0x");
-				out.Hex(address - m->base);
-			}
-			else
-			{
-				out.Add("0x");
-				out.Hex(address);
-				out.Add(" (not in a module)");
-			}
-			out.Add(scanned ? " (stack scan)\n" : "\n");
+			const Module *m = FindModule(address);
+			AddFrame(index, m ? g_names + m->name : nullptr, m ? address - m->base : 0, address, scanned, out);
 		}
 	} // namespace
 
 	void Describe(const void *ucontext, signals::Text &out)
 	{
-		if (g_busy.test_and_set(std::memory_order_acquire))
+		if (!Lock(out))
 		{
-			out.Add("  (no stack trace, another one is being taken)\n");
 			return;
 		}
 
@@ -330,28 +365,17 @@ namespace stack_trace
 			fp = frame[0];
 		}
 
-		g_busy.clear(std::memory_order_release);
+		Unlock();
 	}
 } // namespace stack_trace
 
 #else
 
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <winternl.h>
-
-#include <atomic>
-#include <cstdint>
-#include <cstring>
-#include <initializer_list>
-
 namespace stack_trace
 {
 	namespace
 	{
-		constexpr int kMaxFrames = 48;
 		constexpr int kMaxModules = 4096;
-		constexpr uintptr_t kMaxScan = 4096;
 
 		struct Stack
 		{
@@ -359,8 +383,6 @@ namespace stack_trace
 			uintptr_t high;
 		};
 
-		// One trace at a time: a crash and a hang sample share these.
-		std::atomic_flag g_busy = ATOMIC_FLAG_INIT;
 		CONTEXT g_context;
 		char g_name[128];
 
@@ -407,13 +429,8 @@ namespace stack_trace
 							first = i + 1;
 						}
 					}
-					size_t length = 0;
-					for (size_t i = first; i < count && length + 1 < sizeof(g_name); i++)
-					{
-						const wchar_t c = path.Buffer[i];
-						g_name[length++] = c >= 0x20 && c < 0x7f ? static_cast<char>(c) : '?';
-					}
-					g_name[length] = '\0';
+					signals::Text name {g_name, sizeof(g_name)};
+					name.AddWide(path.Buffer + first, count - first);
 					base = start;
 					return true;
 				}
@@ -532,18 +549,25 @@ namespace stack_trace
 						return true;
 					}
 				}
-				for (int length : {2, 3, 6, 7})
-				{
-					if (p[-length] == 0xFF && (p[-length + 1] & 0x38) == 0x10)
-					{
-						return true;
-					}
-				}
+				return IndirectCallBefore(p, 7);
 			}
 			__except (EXCEPTION_EXECUTE_HANDLER)
 			{
 			}
 			return false;
+		}
+
+		bool Read(uintptr_t address, DWORD64 &value)
+		{
+			__try
+			{
+				value = *reinterpret_cast<const DWORD64 *>(address);
+				return true;
+			}
+			__except (EXCEPTION_EXECUTE_HANDLER)
+			{
+				return false;
+			}
 		}
 
 		// Generated code (KHook's trampolines) has no unwind data: go on from the next return address into a module that fits.
@@ -552,12 +576,8 @@ namespace stack_trace
 			const uintptr_t from = context.Rsp & ~uintptr_t(7);
 			for (uintptr_t a = from; a + 8 <= stack.high && a < from + kMaxScan; a += 8)
 			{
-				uintptr_t value = 0;
-				__try
-				{
-					value = *reinterpret_cast<const uintptr_t *>(a);
-				}
-				__except (EXCEPTION_EXECUTE_HANDLER)
+				DWORD64 value;
+				if (!Read(a, value))
 				{
 					return false;
 				}
@@ -603,22 +623,7 @@ namespace stack_trace
 				uintptr_t base = 0;
 				const RUNTIME_FUNCTION *entry = nullptr;
 				const bool inModule = FindCode(inside, base, entry);
-				out.Add("  #");
-				out.Dec(n);
-				out.Add(" ");
-				if (inModule)
-				{
-					out.Add(g_name);
-					out.Add("+0x");
-					out.Hex(pc - base);
-				}
-				else
-				{
-					out.Add("0x");
-					out.Hex(pc);
-					out.Add(" (not in a module)");
-				}
-				out.Add(scanned ? " (stack scan)\n" : "\n");
+				AddFrame(n, inModule ? g_name : nullptr, pc - base, pc, scanned, out);
 				scanned = false;
 
 				if (entry)
@@ -631,11 +636,10 @@ namespace stack_trace
 				else if (inModule || n == 0)
 				{
 					// Leaf function or bad call target: the return address is on top.
-					if (sp < stack.low || sp + 8 > stack.high || (sp & 7) != 0)
+					if (sp < stack.low || sp + 8 > stack.high || (sp & 7) != 0 || !Read(sp, context.Rip))
 					{
 						break;
 					}
-					context.Rip = *reinterpret_cast<const DWORD64 *>(sp);
 					context.Rsp = sp + 8;
 				}
 				else if (!(scanned = Resync(context, stack)))
@@ -662,14 +666,13 @@ namespace stack_trace
 
 	void Describe(const void *context, signals::Text &out)
 	{
-		if (g_busy.test_and_set(std::memory_order_acquire))
+		if (!Lock(out))
 		{
-			out.Add("  (no stack trace, another one is being taken)\n");
 			return;
 		}
 		g_context = *static_cast<const CONTEXT *>(context);
 		Walk(g_context, Bounds(NtCurrentTeb(), g_context.Rsp), out);
-		g_busy.clear(std::memory_order_release);
+		Unlock();
 	}
 
 	Thread ThisThread()
@@ -691,9 +694,8 @@ namespace stack_trace
 
 	void Sample(const Thread &thread, signals::Text &out)
 	{
-		if (g_busy.test_and_set(std::memory_order_acquire))
+		if (!Lock(out))
 		{
-			out.Add("  (no stack trace, another one is being taken)\n");
 			return;
 		}
 		if (!thread.handle || SuspendThread(thread.handle) == static_cast<DWORD>(-1))
@@ -713,7 +715,7 @@ namespace stack_trace
 			}
 			ResumeThread(thread.handle);
 		}
-		g_busy.clear(std::memory_order_release);
+		Unlock();
 	}
 } // namespace stack_trace
 

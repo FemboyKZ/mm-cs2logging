@@ -7,7 +7,8 @@
 class IVEngineServer2;
 
 // Logs console commands and cvar changes. Server console, rcon, cfg files and plugins all look the same here.
-class CommandLog
+// Also hands secrets the protected cvars: tier0 prints their values.
+class CommandLog : public IConVarListener
 {
 public:
 	enum class Commands
@@ -21,6 +22,7 @@ public:
 	void Stop();
 
 	KHook::Return<void> OnDispatch(ICvar *cvar, ConCommandRef command, const CCommandContext &context, const CCommand &args);
+	void OnConVarCreated(ConVarRefAbstract *cvar) override;
 
 private:
 	static void OnCvarChanged(ConVarRefAbstract *ref, CSplitScreenSlot slot, const char *newValue, const char *oldValue,

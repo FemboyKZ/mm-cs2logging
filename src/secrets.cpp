@@ -1,6 +1,8 @@
 #include "secrets.h"
 
+#include <atomic>
 #include <cstring>
+#include <mutex>
 
 namespace secrets
 {
@@ -8,6 +10,8 @@ namespace secrets
 	{
 		constexpr char kHidden[] = "<hidden>";
 		constexpr char kLogonToken[] = "logon token '";
+		// libengine2 logs each rcon command whole.
+		constexpr char kRcon[] = "rcon from \"";
 
 		// ASCII only: the locale's tolower and isspace are not safe in a signal handler.
 		char Lower(char c)
@@ -62,6 +66,33 @@ namespace secrets
 			return std::strlen(word) == length && std::memcmp(name, word, length) == 0;
 		}
 
+		// Cvar names ignore case.
+		bool EqualsLoosely(const char *name, size_t length, const char *word)
+		{
+			size_t i = 0;
+			for (; i < length && word[i] && Lower(name[i]) == Lower(word[i]); i++)
+			{
+			}
+			return i == length && !word[i];
+		}
+
+		// Published by the size: signal handlers read it without a lock.
+		char g_added[16384];
+		std::atomic<size_t> g_addedSize {0};
+
+		bool IsAdded(const char *name, size_t length)
+		{
+			const size_t size = g_addedSize.load(std::memory_order_acquire);
+			for (size_t at = 0; at < size; at += std::strlen(g_added + at) + 1)
+			{
+				if (EqualsLoosely(name, length, g_added + at))
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
 		bool IsSecret(const char *name, size_t length)
 		{
 			for (const char *part : {"password", "token", "authkey", "apikey", "secret", "webhook"})
@@ -72,7 +103,7 @@ namespace secrets
 				}
 			}
 			// dathost_game_server_id is DatHost's own launch parameter, not a cvar.
-			return Equals(name, length, "sv_setsteamaccount") || Equals(name, length, "dathost_game_server_id");
+			return Equals(name, length, "sv_setsteamaccount") || Equals(name, length, "dathost_game_server_id") || IsAdded(name, length);
 		}
 
 		// The value after a secret -name or +name: the next word, or a quoted string, unless it is the next parameter.
@@ -129,8 +160,57 @@ namespace secrets
 					pos++;
 				}
 				const size_t markerLength = sizeof(kLogonToken) - 1;
+				const size_t rconLength = sizeof(kRcon) - 1;
+				if (size - start >= rconLength && std::memcmp(text + start, kRcon, rconLength) == 0)
+				{
+					const size_t lineEnd = Find(text, size, start, '\n');
+					const size_t close = Find(text, size, start + rconLength, '"');
+					size_t at = close + 2 <= lineEnd && text[close + 1] == ':' ? close + 2 : lineEnd;
+					// As the command log: whatever follows a secret name is left out.
+					while (at < lineEnd)
+					{
+						while (at < lineEnd && IsSpace(text[at]))
+						{
+							at++;
+						}
+						const size_t wordStart = at;
+						while (at < lineEnd && !IsSpace(text[at]))
+						{
+							at++;
+						}
+						size_t nameStart = wordStart;
+						size_t nameEnd = at;
+						while (nameStart < nameEnd && text[nameStart] == '"')
+						{
+							nameStart++;
+						}
+						while (nameEnd > nameStart && (text[nameEnd - 1] == '"' || text[nameEnd - 1] == ';'))
+						{
+							nameEnd--;
+						}
+						if (nameEnd > nameStart && IsSecret(text + nameStart, nameEnd - nameStart))
+						{
+							size_t value = at;
+							while (value < lineEnd && (text[value] == ' ' || text[value] == '\t'))
+							{
+								value++;
+							}
+							size_t end = lineEnd;
+							while (end > value && text[end - 1] == '\r')
+							{
+								end--;
+							}
+							if (end > value)
+							{
+								hide(value, end);
+							}
+							break;
+						}
+					}
+					pos = lineEnd;
+				}
 				// The engine's own "Logging into Steam gameserver account with logon token 'ABCDEF12xxxx...'" keeps 8 characters.
-				if (size - start >= markerLength && std::memcmp(text + start, kLogonToken, markerLength) == 0)
+				else if (size - start >= markerLength && std::memcmp(text + start, kLogonToken, markerLength) == 0)
 				{
 					const size_t value = start + markerLength;
 					const size_t close = Find(text, size, value, '\'');
@@ -171,6 +251,20 @@ namespace secrets
 	bool IsSecretName(const char *name)
 	{
 		return IsSecret(name, std::strlen(name));
+	}
+
+	void AddSecretName(const char *name)
+	{
+		static std::mutex writer;
+		std::lock_guard<std::mutex> lock(writer);
+		const size_t length = std::strlen(name);
+		const size_t size = g_addedSize.load(std::memory_order_relaxed);
+		if (IsSecret(name, length) || size + length + 1 > sizeof(g_added))
+		{
+			return;
+		}
+		std::memcpy(g_added + size, name, length + 1);
+		g_addedSize.store(size + length + 1, std::memory_order_release);
 	}
 
 	void Redact(std::string &text)

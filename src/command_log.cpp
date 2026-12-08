@@ -5,7 +5,63 @@
 
 #include <engine2/ivengineserver2.h>
 
+#include <chrono>
+#include <mutex>
 #include <string>
+#include <unordered_map>
+
+namespace
+{
+	constexpr int kMaxChangesPerSecond = 10;
+
+	struct Rate
+	{
+		std::chrono::steady_clock::time_point windowStart;
+		int count = 0;
+		bool muted = false;
+		int skipped = 0;
+	};
+
+	std::mutex g_rateMutex;
+	std::unordered_map<std::string, Rate> g_rates;
+
+	bool WithinRate(const char *name)
+	{
+		const auto now = std::chrono::steady_clock::now();
+		int unmutedAfter = -1;
+		bool muting = false;
+		bool muted;
+		{
+			std::lock_guard<std::mutex> lock(g_rateMutex);
+			Rate &rate = g_rates[name];
+			if (now - rate.windowStart >= std::chrono::seconds(1))
+			{
+				if (rate.muted && rate.count <= kMaxChangesPerSecond)
+				{
+					rate.muted = false;
+					unmutedAfter = rate.skipped;
+					rate.skipped = 0;
+				}
+				rate.windowStart = now;
+				rate.count = 0;
+			}
+			muting = ++rate.count > kMaxChangesPerSecond && !rate.muted;
+			rate.muted |= muting;
+			rate.skipped += rate.muted;
+			muted = rate.muted;
+		}
+		if (unmutedAfter >= 0)
+		{
+			MMU_LOG_INFO("Cvar %s slowed down, %d changes were not logged.\n", name, unmutedAfter);
+		}
+		if (muting)
+		{
+			MMU_LOG_INFO("Cvar %s changes more than %d times a second, its changes are not logged until it slows down.\n", name,
+						 kMaxChangesPerSecond);
+		}
+		return !muted;
+	}
+} // namespace
 
 void CommandLog::Start(ICvar *cvar, IVEngineServer2 *engine, Commands commands, bool cvars)
 {
@@ -13,6 +69,11 @@ void CommandLog::Start(ICvar *cvar, IVEngineServer2 *engine, Commands commands, 
 	m_engine = engine;
 	m_commands = cvar ? commands : Commands::Off;
 	m_cvars = cvar && cvars;
+	if (m_cvar)
+	{
+		// tier0 also calls it for every cvar that exists already.
+		m_cvar->RegisterCreationListeners(this);
+	}
 	if (m_commands != Commands::Off)
 	{
 		m_hook = new KHook::Virtual<ICvar, void, ConCommandRef, const CCommandContext &, const CCommand &>(&ICvar::DispatchConCommand, this,
@@ -27,6 +88,10 @@ void CommandLog::Start(ICvar *cvar, IVEngineServer2 *engine, Commands commands, 
 
 void CommandLog::Stop()
 {
+	if (m_cvar)
+	{
+		m_cvar->RemoveCreationListeners(this);
+	}
 	if (m_hook)
 	{
 		m_hook->Remove(m_cvar);
@@ -39,6 +104,7 @@ void CommandLog::Stop()
 		m_cvars = false;
 	}
 	m_commands = Commands::Off;
+	m_cvar = nullptr;
 }
 
 // Before the command runs, so a quit or a crash it causes comes after it in the file.
@@ -78,6 +144,14 @@ KHook::Return<void> CommandLog::OnDispatch(ICvar *, ConCommandRef command, const
 	return {KHook::Action::Ignore};
 }
 
+void CommandLog::OnConVarCreated(ConVarRefAbstract *cvar)
+{
+	if (cvar && cvar->IsConVarDataValid() && cvar->IsFlagSet(FCVAR_PROTECTED))
+	{
+		secrets::AddSecretName(cvar->GetName());
+	}
+}
+
 void CommandLog::OnCvarChanged(ConVarRefAbstract *ref, CSplitScreenSlot, const char *newValue, const char *oldValue, ConVarUserInfoSet_t *userinfo)
 {
 	// A player's userinfo cvar, not the server's.
@@ -86,6 +160,10 @@ void CommandLog::OnCvarChanged(ConVarRefAbstract *ref, CSplitScreenSlot, const c
 		return;
 	}
 	const char *name = ref->GetName();
+	if (!WithinRate(name))
+	{
+		return;
+	}
 	if (ref->IsFlagSet(FCVAR_PROTECTED) || secrets::IsSecretName(name))
 	{
 		MMU_LOG_INFO("Cvar %s changed (value hidden)\n", name);

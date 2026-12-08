@@ -8,6 +8,7 @@
 #include <cstring>
 #include <ctime>
 #include <system_error>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -85,6 +86,10 @@ void LogFile::Close()
 	if (m_file)
 	{
 		m_raw.store(signals::kNoFile);
+		for (int i = 0; i < 1000 && m_dupping.load() != 0; i++)
+		{
+			std::this_thread::yield();
+		}
 		std::fclose(m_file);
 		m_file = nullptr;
 	}
@@ -92,7 +97,10 @@ void LogFile::Close()
 
 signals::RawFile LogFile::Dup() const
 {
-	return signals::DupRaw(m_raw.load());
+	m_dupping.fetch_add(1);
+	const signals::RawFile file = signals::DupRaw(m_raw.load());
+	m_dupping.fetch_sub(1);
+	return file;
 }
 
 bool LogFile::DueToEnd() const

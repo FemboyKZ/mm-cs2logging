@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <initializer_list>
 #include <pthread.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #else
 #define WIN32_LEAN_AND_MEAN
@@ -63,12 +64,17 @@ namespace signals
 
 	void WriteRaw(RawFile file, const char *data, size_t size)
 	{
-		(void)!write(file, data, size);
+		(void)!syscall(SYS_write, file, data, size);
 	}
 
 	void CloseRaw(RawFile file)
 	{
 		close(file);
+	}
+
+	RawFile StdErr()
+	{
+		return STDERR_FILENO;
 	}
 
 	bool ThreadFinished(std::thread &thread)
@@ -167,6 +173,21 @@ namespace signals
 		CloseHandle(file);
 	}
 
+	RawFile StdErr()
+	{
+		const HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
+		return err == INVALID_HANDLE_VALUE ? kNoFile : err;
+	}
+
+	void Text::AddWide(const wchar_t *s, size_t count)
+	{
+		for (size_t i = 0; i < count && length + 1 < size; i++)
+		{
+			data[length++] = s[i] >= 0x20 && s[i] < 0x7f ? static_cast<char>(s[i]) : '?';
+		}
+		data[length] = '\0';
+	}
+
 	bool ThreadFinished(std::thread &thread)
 	{
 		return !thread.joinable() || WaitForSingleObject(thread.native_handle(), 0) == WAIT_OBJECT_0;
@@ -188,15 +209,7 @@ namespace signals
 			return;
 		}
 		const auto *name = reinterpret_cast<const UNICODE_STRING *>(buffer);
-		char ascii[64];
-		size_t n = 0;
-		for (size_t i = 0; i < name->Length / sizeof(wchar_t) && n + 1 < sizeof(ascii); i++)
-		{
-			const wchar_t c = name->Buffer[i];
-			ascii[n++] = c >= 0x20 && c < 0x7f ? static_cast<char>(c) : '?';
-		}
-		ascii[n] = '\0';
-		out.Add(ascii);
+		out.AddWide(name->Buffer, name->Length / sizeof(wchar_t));
 	}
 #endif
 } // namespace signals

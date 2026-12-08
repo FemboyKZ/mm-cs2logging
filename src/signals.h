@@ -20,6 +20,9 @@ namespace signals
 		void Add(const char *s);
 		void Dec(long long value);
 		void Hex(unsigned long long value);
+#ifdef _WIN32
+		void AddWide(const wchar_t *s, size_t count);
+#endif
 	};
 
 	// A HANDLE on Windows. Signal-safe.
@@ -31,9 +34,10 @@ namespace signals
 	inline constexpr RawFile kNoFile = -1;
 #endif
 	RawFile DupRaw(RawFile file);
-	// Windows: past the stdout capture.
+	// Past the stdout capture.
 	void WriteRaw(RawFile file, const char *data, size_t size);
 	void CloseRaw(RawFile file);
+	RawFile StdErr();
 
 	// Never started or joined; on Windows also ended, as at the process exit.
 	bool ThreadFinished(std::thread &thread);

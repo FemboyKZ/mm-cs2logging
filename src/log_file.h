@@ -38,6 +38,8 @@ private:
 	bool m_failing = false;
 	size_t m_lostBytes = 0;
 	std::atomic<signals::RawFile> m_raw {signals::kNoFile};
+	// Close waits for these, or a dup could hit a reused descriptor.
+	mutable std::atomic<int> m_dupping {0};
 };
 
 #endif // _INCLUDE_CS2LOGGING_LOG_FILE_H_
