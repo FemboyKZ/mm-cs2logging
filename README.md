@@ -4,12 +4,13 @@
 
 Metamod: Source plugin that saves the CS2 server console to log files, for hosts whose panel keeps no console log.
 
-Saves every logging channel with timestamps, plus the console the engine kept in memory before the plugin loaded.
-On Linux it also saves what is printed straight to stdout/stderr.
-It also logs Steam connection changes with the result codes the engine leaves out, and starts each file with the Steam state.
-On Linux it also logs crashes with the crashing thread's stack and glibc's error message, stop signals with their sender, and main thread stalls.
-Commands and cvar changes are logged too.
-Passwords, tokens, API keys, `sv_setsteamaccount` and `dathost_game_server_id` are hidden, including in the startup command line.
+- **Console**: every logging channel with timestamps, plus what the engine kept in memory before the plugin loaded.
+- **stdout/stderr**: what libraries print outside the engine's logging *(Linux)*.
+- **Steam**: connection changes with the result codes the engine leaves out; each file starts with the Steam state.
+- **Crashes**: the crashing thread's stack and glibc's error message *(Linux)*.
+- **Stops and stalls**: stop signals with their sender, main thread stalls *(Linux)*.
+- **Commands and cvars**: who ran what, old and new values.
+- **Secrets hidden**: passwords, tokens, API keys and `sv_setsteamaccount`, including in the startup command line.
 
 ## Usage
 
