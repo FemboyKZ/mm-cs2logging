@@ -64,19 +64,17 @@ On Windows a report starts with the exception, as in `---- EXCEPTION_ACCESS_VIOL
 
 ### Limits
 
-- The startup history stops at the engine's line limit, shown in the file's first line.
-- `capture_stdout`:
-  - Linux: only works on glibc builds whose `write`/`writev` it recognises (2.31, 2.36, 2.41), else it warns and is off.
-  - Windows: sees writes made through a module's imports, which is how kernel32, the C runtime and .NET call `WriteFile`. A module that looked up kernelbase's own function, or calls `NtWriteFile`, is not seen. A module loaded later is seen within a second.
-  - Lines arrive about 0.5 s late. A crash or a stop signal still saves them, `SIGKILL`, `taskkill /F` and the OOM killer don't.
-  - Raw `syscall` output is not seen.
-- Crash reports are best effort.
-  - Linux: a stack overflow off the main thread is not in the file. A crash handler that installs itself again, as AcceleratorCS2 does every frame, takes crashes over: the console warns once, and its dumps hold them.
-  - Windows: crashes are seen where tier0 handles them, in its `MiniDumpExceptionHandler`. A fast fail (stack buffer overrun, `abort()`, `std::terminate`) skips every handler. Past generated code (Metamod's hooks, .NET) a stack goes on by a stack scan.
-- On Windows, Ctrl+C and Ctrl+Break are logged but don't stop the server: engine2's console ignores them. Closing the console window does.
-- While the disk is full or writing fails, lines are dropped. The console warns once, and the file notes how much was lost.
-- `log_commands` can't tell the console, rcon, cfg files and plugins apart, so every map load logs its cfg files' commands.
-- `hang_seconds` starts with the Steam game server, whose callbacks count the frames.
+- **History**: only the lines the engine kept before the plugin loaded, up to the limit shown in the file's first line.
+- **stdout/stderr**: lines arrive about 0.5 s late; a crash or stop still saves them, `SIGKILL`, `taskkill /F` and the OOM killer don't.
+  Linux: glibc 2.31, 2.36 and 2.41 only, and raw `syscall` output is missed. Windows: writes that skip a module's imports (`NtWriteFile`, kernelbase's own `WriteFile`) are missed.
+- **Crashes**: best effort.
+  Linux: a stack overflow off the main thread is missed, and a crash handler that keeps reinstalling itself (AcceleratorCS2) takes crashes over; the console warns once.
+  Windows: fast fails (`abort()`, `std::terminate`, stack buffer overruns) skip every handler, and frames past hooks or .NET come from a stack scan.
+- **Stops**: on Windows, Ctrl+C and Ctrl+Break are logged but the server ignores them; closing the console window stops it.
+- **Stalls**: counted from when the Steam game server starts.
+- **Commands**: the console, rcon, cfg files and plugins look the same, so every map load logs its cfg files' commands.
+- **Filtered lines**: what a console filter such as CleanerCS2 hides is not in the file either.
+- **Write errors**: lines are dropped while writing fails; the console warns once and the file notes how much was lost.
 
 ## Building
 
