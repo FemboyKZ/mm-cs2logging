@@ -186,17 +186,67 @@ namespace
 		pthread_sigmask(SIG_SETMASK, &old, nullptr);
 	}
 
-	bool InTier0(const struct sigaction &action)
+	const char *HandlerModule(const struct sigaction &action)
 	{
 		void *handler = (action.sa_flags & SA_SIGINFO) ? reinterpret_cast<void *>(action.sa_sigaction) : reinterpret_cast<void *>(action.sa_handler);
 		Dl_info info;
 		if (handler == reinterpret_cast<void *>(SIG_DFL) || handler == reinterpret_cast<void *>(SIG_IGN) || !dladdr(handler, &info)
 			|| !info.dli_fname)
 		{
-			return false;
+			return nullptr;
 		}
 		const char *slash = std::strrchr(info.dli_fname, '/');
-		return std::strcmp(slash ? slash + 1 : info.dli_fname, "libtier0.so") == 0;
+		return slash ? slash + 1 : info.dli_fname;
+	}
+
+	bool InTier0(const struct sigaction &action)
+	{
+		const char *module = HandlerModule(action);
+		return module && std::strcmp(module, "libtier0.so") == 0;
+	}
+
+	// AcceleratorCS2's Breakpad installs itself again every frame, and never calls the handler it replaced after a dump.
+	std::thread g_watch;
+	std::atomic<bool> g_watchStop {false};
+
+	const Watched *TakenOver(const char *&module)
+	{
+		for (const Watched &w : kSignals)
+		{
+			struct sigaction current;
+			if (!w.crash || !(g_viaTier0[w.sig] || g_own[w.sig]) || sigaction(w.sig, nullptr, &current) != 0)
+			{
+				continue;
+			}
+			const bool ours = g_viaTier0[w.sig] ? InTier0(current) : (current.sa_flags & SA_SIGINFO) && current.sa_sigaction == &OnSignal;
+			if (!ours)
+			{
+				module = HandlerModule(current);
+				return &w;
+			}
+		}
+		return nullptr;
+	}
+
+	void Watch()
+	{
+		bool warned = false;
+		for (int tick = 1; !g_watchStop.load(); tick++)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+			if (tick % 10)
+			{
+				continue;
+			}
+			const char *module = nullptr;
+			const Watched *taken = TakenOver(module);
+			if (taken && !warned)
+			{
+				MMU_LOG_WARN("Another crash handler (%s) took %s over, the crashes it handles are not in this log.\n", module ? module : "unknown",
+							 taken->name);
+			}
+			warned = taken != nullptr;
+		}
 	}
 } // namespace
 
@@ -239,10 +289,18 @@ namespace fatal_signals
 		}
 		MMU_LOG_INFO("Crashes and stop signals are logged, %d of %d signals through tier0's handlers.\n", viaTier0,
 					 static_cast<int>(sizeof(kSignals) / sizeof(kSignals[0])));
+		g_watchStop.store(false);
+		signals::StopSignalsBlocked blocked;
+		g_watch = std::thread(&Watch);
 	}
 
 	void Stop()
 	{
+		if (g_watch.joinable())
+		{
+			g_watchStop.store(true);
+			g_watch.join();
+		}
 		for (const Watched &w : kSignals)
 		{
 			if (g_viaTier0[w.sig])

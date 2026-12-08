@@ -71,7 +71,7 @@ On Windows a report starts with the exception, as in `---- EXCEPTION_ACCESS_VIOL
   - Lines arrive about 0.5 s late. A crash or a stop signal still saves them, `SIGKILL`, `taskkill /F` and the OOM killer don't.
   - Raw `syscall` output is not seen.
 - Crash reports are best effort.
-  - Linux: a stack overflow off the main thread is not in the file.
+  - Linux: a stack overflow off the main thread is not in the file. A crash handler that installs itself again, as AcceleratorCS2 does every frame, takes crashes over: the console warns once, and its dumps hold them.
   - Windows: crashes are seen where tier0 handles them, in its `MiniDumpExceptionHandler`. A fast fail (stack buffer overrun, `abort()`, `std::terminate`) skips every handler. Past generated code (Metamod's hooks, .NET) a stack goes on by a stack scan.
 - On Windows, Ctrl+C and Ctrl+Break are logged but don't stop the server: engine2's console ignores them. Closing the console window does.
 - While the disk is full or writing fails, lines are dropped. The console warns once, and the file notes how much was lost.
