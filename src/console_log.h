@@ -27,6 +27,8 @@ public:
 	signals::RawFile FlushForSignal();
 	// Bypasses tier0, whose logging lock a stuck thread may hold.
 	void Report(const std::string &text);
+	// Except this plugin's own lines.
+	void SkipThisThread(bool on);
 
 	void Log(const LoggingContext_t *pContext, const tchar *pMessage) override;
 
@@ -44,7 +46,7 @@ private:
 	{
 		Clock::time_point time;
 		std::chrono::system_clock::time_point stamp;
-		const char *tag;
+		const char *tag; // null: written with its twin
 		std::string text;
 	};
 
@@ -73,6 +75,8 @@ private:
 	std::string m_pending;
 	size_t m_droppedBytes = 0;
 	bool m_atLineStart = true;
+	LoggingChannelID_t m_lineChannel = 0;
+	std::atomic<std::thread::id> m_skippedThread {};
 	bool m_stop = false;
 	// A changed header line, until the writer takes it.
 	std::string m_fileHeader;

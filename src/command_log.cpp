@@ -101,20 +101,36 @@ namespace
 		}
 		return !verdict.muted;
 	}
+
+	// tier0 finds commands whatever their case.
+	bool IsCommand(const char *name, const char *command)
+	{
+		for (; *name && *command; name++, command++)
+		{
+			const char lower = *name >= 'A' && *name <= 'Z' ? *name - 'A' + 'a' : *name;
+			if (lower != *command)
+			{
+				return false;
+			}
+		}
+		return !*name && !*command;
+	}
 } // namespace
 
-void CommandLog::Start(ICvar *cvar, IVEngineServer2 *engine, Commands commands, bool cvars)
+void CommandLog::Start(ICvar *cvar, IVEngineServer2 *engine, Commands commands, bool cvars, std::function<void(bool)> onRedirect)
 {
 	m_cvar = cvar;
 	m_engine = engine;
 	m_commands = cvar ? commands : Commands::Off;
 	m_cvars = cvar && cvars;
+	m_onRedirect = cvar ? std::move(onRedirect) : nullptr;
+	m_redirected = false;
 	if (m_cvar)
 	{
 		// tier0 also calls it for every cvar that exists already.
 		m_cvar->RegisterCreationListeners(this);
 	}
-	if (m_commands != Commands::Off)
+	if (m_commands != Commands::Off || m_onRedirect)
 	{
 		m_hook = new KHook::Virtual<ICvar, void, ConCommandRef, const CCommandContext &, const CCommand &>(&ICvar::DispatchConCommand, this,
 																										   &CommandLog::OnDispatch, nullptr);
@@ -143,6 +159,12 @@ void CommandLog::Stop()
 		m_cvar->RemoveGlobalChangeCallback(&CommandLog::OnCvarChanged);
 		m_cvars = false;
 	}
+	if (m_redirected)
+	{
+		m_onRedirect(false);
+		m_redirected = false;
+	}
+	m_onRedirect = nullptr;
 	m_commands = Commands::Off;
 	m_cvar = nullptr;
 	m_engine = nullptr;
@@ -151,10 +173,33 @@ void CommandLog::Stop()
 // Before the command runs, so a quit or a crash it causes comes after it in the file.
 KHook::Return<void> CommandLog::OnDispatch(ICvar *, ConCommandRef command, const CCommandContext &context, const CCommand &args)
 {
-	const int slot = context.GetPlayerSlot().Get();
-	if (slot >= 0 && (m_commands != Commands::All || !CommandWithinRate(slot)))
+	// rcon prints its command's output between these two.
+	const char *name = args.ArgC() ? args.Arg(0) : "";
+	if (m_redirected && IsCommand(name, "redirectend"))
 	{
-		return {KHook::Action::Ignore};
+		m_redirected = false;
+		m_onRedirect(false);
+	}
+	LogCommand(context, args);
+	if (m_onRedirect && !m_redirected && IsCommand(name, "redirectstart"))
+	{
+		m_redirected = true;
+		m_onRedirect(true);
+	}
+	return {KHook::Action::Ignore};
+}
+
+void CommandLog::LogCommand(const CCommandContext &context, const CCommand &args)
+{
+	const int slot = context.GetPlayerSlot().Get();
+	if (m_commands == Commands::Off || (slot >= 0 && (m_commands != Commands::All || !CommandWithinRate(slot))))
+	{
+		return;
+	}
+	// The engine prints a line for each.
+	if (slot < 0 && !m_redirected && args.ArgC() && (IsCommand(args.Arg(0), "echo") || IsCommand(args.Arg(0), "exec")))
+	{
+		return;
 	}
 
 	// Whatever follows a secret name, the command's own or an argument's (sm_cvar sv_password x), is left out.
@@ -187,7 +232,6 @@ KHook::Return<void> CommandLog::OnDispatch(ICvar *, ConCommandRef command, const
 		const char *id = m_engine ? m_engine->GetPlayerNetworkIDString(CPlayerSlot(slot)) : nullptr;
 		MMU_LOG_INFO("Command from player %d%s%s: %s\n", slot, id ? " " : "", id ? id : "", line.c_str());
 	}
-	return {KHook::Action::Ignore};
 }
 
 void CommandLog::OnConVarCreated(ConVarRefAbstract *cvar)

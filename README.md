@@ -50,14 +50,15 @@ Frames are `module+offset` (on Windows, from the image base); `(stack scan)` fra
 
 `cfg/cs2logging/core.cfg`:
 
-| Key              | Default  | Meaning                                                                       |
-| ---------------- | -------- | ----------------------------------------------------------------------------- |
-| `retention_days` | `14`     | Log files older than this are deleted, `0` keeps them all                     |
-| `max_size_mb`    | `1024`   | The oldest files are deleted past this size in all, `0` turns it off          |
-| `capture_stdout` | `1`      | Also save what libraries print to stdout/stderr                               |
-| `hang_seconds`   | `30`     | Log the main thread's stack after this long without a frame, `0` turns it off |
-| `log_commands`   | `server` | `off`, `server` (console, rcon, cfg files, plugins) or `all` (players' too)   |
-| `log_cvars`      | `1`      | Log each cvar change with its old and new value                               |
+| Key               | Default  | Meaning                                                                       |
+| ----------------- | -------- | ----------------------------------------------------------------------------- |
+| `retention_days`  | `14`     | Log files older than this are deleted, `0` keeps them all                     |
+| `max_size_mb`     | `1024`   | The oldest files are deleted past this size in all, `0` turns it off          |
+| `capture_stdout`  | `1`      | Also save what libraries print to stdout/stderr                               |
+| `hang_seconds`    | `30`     | Log the main thread's stack after this long without a frame, `0` turns it off |
+| `log_commands`    | `server` | `off`, `server` (console, rcon, cfg files, plugins) or `all` (players' too)   |
+| `log_cvars`       | `1`      | Log each cvar change with its old and new value                               |
+| `log_rcon_output` | `1`      | Log what rcon commands print, `0` leaves it out (hosts poll `status_json`)    |
 
 ### Limits
 
@@ -65,6 +66,7 @@ Frames are `module+offset` (on Windows, from the image base); `(stack scan)` fra
 - **Crashes**: best effort. AcceleratorCS2 takes Linux crashes over (the console warns once);
   on Windows, `abort()`, `std::terminate` and stack buffer overruns skip every handler.
 - **Commands**: the console, rcon, cfg files and plugins look the same, so every map load logs its cfg files' commands.
+  `echo` and `exec` are left out, as the engine prints a line for each.
 - **Secrets**: a secret in any other form, such as a URL or a plugin's own message, is saved as printed.
 - **Filtered lines**: what a console filter such as CleanerCS2 hides is not in the file either.
 

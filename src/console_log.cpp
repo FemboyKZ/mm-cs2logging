@@ -209,9 +209,10 @@ void ConsoleLog::Log(const LoggingContext_t *pContext, const tchar *pMessage)
 	// Outside the lock: localtime locks too.
 	const std::string stamp = Timestamp(std::chrono::system_clock::now());
 	const size_t length = std::strlen(pMessage);
+	const bool skipped = m_skippedThread.load() == std::this_thread::get_id() && std::strcmp(channel, mmu::log::Tag()) != 0;
 
 	Locked locked(*this);
-	if (m_pending.size() >= kMaxPending)
+	if (!skipped && m_pending.size() >= kMaxPending)
 	{
 		// The next message starts a new line.
 		if (!m_atLineStart)
@@ -223,25 +224,35 @@ void ConsoleLog::Log(const LoggingContext_t *pContext, const tchar *pMessage)
 		m_droppedBytes += length;
 		return;
 	}
+	// status_json's last line has no newline.
+	if (!skipped && !m_atLineStart && pContext->m_ChannelID != m_lineChannel)
+	{
+		m_pending += '\n';
+		m_atLineStart = true;
+	}
 	for (const char *p = pMessage; *p;)
 	{
-		if (m_atLineStart)
-		{
-			m_pending += stamp;
-			if (*channel && !tagged)
-			{
-				m_pending += '[';
-				m_pending += channel;
-				m_pending += "] ";
-				m_pending += SeverityTag(pContext->m_Severity);
-			}
-		}
-
 		const char *newline = std::strchr(p, '\n');
 		const char *end = newline ? newline + 1 : p + std::strlen(p);
-		m_pending.append(p, end);
-		m_atLineStart = newline != nullptr;
+		if (!skipped)
+		{
+			if (m_atLineStart)
+			{
+				m_pending += stamp;
+				m_lineChannel = pContext->m_ChannelID;
+				if (*channel && !tagged)
+				{
+					m_pending += '[';
+					m_pending += channel;
+					m_pending += "] ";
+					m_pending += SeverityTag(pContext->m_Severity);
+				}
+			}
+			m_pending.append(p, end);
+			m_atLineStart = newline != nullptr;
+		}
 
+		// Skipped lines still cancel their stdout copies.
 		if (m_collectTier0Lines)
 		{
 			m_tier0Line.append(p, newline ? newline : end);
@@ -258,10 +269,13 @@ void ConsoleLog::Log(const LoggingContext_t *pContext, const tchar *pMessage)
 		p = end;
 	}
 	// Cut by tier0: the next message would run on in this line.
-	if (length == kTier0Cut && !m_atLineStart)
+	if (length == kTier0Cut && pMessage[length - 1] != '\n')
 	{
-		m_pending += '\n';
-		m_atLineStart = true;
+		if (!skipped)
+		{
+			m_pending += '\n';
+			m_atLineStart = true;
+		}
 		if (m_collectTier0Lines)
 		{
 			m_tier0Lines.push_back(std::move(m_tier0Line));
@@ -364,6 +378,11 @@ void ConsoleLog::WriterLoop()
 	}
 }
 
+void ConsoleLog::SkipThisThread(bool on)
+{
+	m_skippedThread = on ? std::this_thread::get_id() : std::thread::id();
+}
+
 // Stdout lines matching a recent tier0 line are the engine's echo and are dropped.
 void ConsoleLog::CollectStdout(std::vector<std::string> &tier0Lines, bool final, std::string &batch)
 {
@@ -393,6 +412,11 @@ void ConsoleLog::CollectStdout(std::vector<std::string> &tier0Lines, bool final,
 	while (!m_held.empty() && (final || now - m_held.front().time >= kHold))
 	{
 		Held &held = m_held.front();
+		if (!held.tag)
+		{
+			m_held.pop_front();
+			continue;
+		}
 		auto seen = m_seen.find(std::hash<std::string>()(held.text));
 		if (seen != m_seen.end() && seen->second.unmatched)
 		{
@@ -401,9 +425,20 @@ void ConsoleLog::CollectStdout(std::vector<std::string> &tier0Lines, bool final,
 		}
 		else
 		{
+			// Asserts go to both.
+			const char *tag = held.tag;
+			for (auto twin = m_held.begin() + 1; twin != m_held.end() && twin->time - held.time <= kHold; ++twin)
+			{
+				if (twin->tag && twin->tag != held.tag && twin->text == held.text)
+				{
+					tag = "stdout+stderr";
+					twin->tag = nullptr;
+					break;
+				}
+			}
 			batch += Timestamp(held.stamp);
 			batch += '[';
-			batch += held.tag;
+			batch += tag;
 			batch += "] ";
 			batch += held.text;
 			batch += '\n';

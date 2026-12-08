@@ -12,6 +12,7 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <iterator>
 #include <string>
 #include <system_error>
@@ -52,6 +53,7 @@ namespace
 		int hangSeconds = 30;
 		CommandLog::Commands logCommands = CommandLog::Commands::Server;
 		bool logCvars = true;
+		bool logRconOutput = true;
 	};
 
 	void ParseSwitch(const std::string &key, const std::string &value, bool &out)
@@ -92,6 +94,11 @@ namespace
 		if (key == "log_cvars")
 		{
 			ParseSwitch(key, value, config->logCvars);
+			return;
+		}
+		if (key == "log_rcon_output")
+		{
+			ParseSwitch(key, value, config->logRconOutput);
 			return;
 		}
 		if (key == "log_commands")
@@ -171,7 +178,12 @@ bool CS2LoggingPlugin::Load(PluginId id, ISmmAPI *ismm, char *error, size_t maxl
 	{
 		MMU_LOG_WARN("%s not found, players' commands are logged without their SteamID.\n", INTERFACEVERSION_VENGINESERVER);
 	}
-	g_commandLog.Start(cvar, engine, config.logCommands, config.logCvars);
+	std::function<void(bool)> onRedirect;
+	if (!config.logRconOutput)
+	{
+		onRedirect = [](bool on) { g_consoleLog->SkipThisThread(on); };
+	}
+	g_commandLog.Start(cvar, engine, config.logCommands, config.logCvars, std::move(onRedirect));
 
 	std::string kept = config.retentionDays > 0 ? "files are kept " + std::to_string(config.retentionDays) + " days" : "";
 	if (config.maxSizeMb > 0)
