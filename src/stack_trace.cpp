@@ -1,14 +1,18 @@
 #include "stack_trace.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
-#include <chrono>
 #include <initializer_list>
 #include <iterator>
 #include <thread>
 
 #ifdef __linux__
+#include "signals.h"
+
+#include <cerrno>
+#include <csignal>
 #include <fcntl.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -29,9 +33,9 @@ namespace stack_trace
 		std::atomic<unsigned long> g_holder {0};
 
 		// Another thread's trace ends soon; one this thread left behind (a fault inside it) never does.
-		bool Lock(signals::Text &out)
+		bool Lock(signal_safe::Text &out)
 		{
-			const unsigned long self = signals::CurrentThread();
+			const unsigned long self = signal_safe::CurrentThread();
 			for (int waited = 0;; waited++)
 			{
 				unsigned long holder = 0;
@@ -65,7 +69,7 @@ namespace stack_trace
 			return false;
 		}
 
-		void AddFrame(int index, const char *module, uintptr_t offset, uintptr_t address, bool scanned, signals::Text &out)
+		void AddFrame(int index, const char *module, uintptr_t offset, uintptr_t address, bool scanned, signal_safe::Text &out)
 		{
 			out.Add("  #");
 			out.Dec(index);
@@ -282,14 +286,14 @@ namespace stack_trace
 			return (room >= 5 && p[-5] == 0xE8) || IndirectCallBefore(p, room);
 		}
 
-		void Frame(int index, uintptr_t address, bool scanned, signals::Text &out)
+		void Frame(int index, uintptr_t address, bool scanned, signal_safe::Text &out)
 		{
 			const Module *m = FindModule(address);
 			AddFrame(index, m ? g_names + m->name : nullptr, m ? address - m->base : 0, address, scanned, out);
 		}
 	} // namespace
 
-	void Describe(const void *ucontext, signals::Text &out)
+	void Describe(const void *ucontext, signal_safe::Text &out)
 	{
 		if (!Lock(out))
 		{
@@ -380,6 +384,84 @@ namespace stack_trace
 
 		Unlock();
 	}
+
+	namespace
+	{
+		struct sigaction g_previousSample;
+		std::atomic<int> g_sampleState {0}; // 1 asked, 2 written
+		bool g_unanswered = false;
+		char g_sample[8192];
+
+		void OnSample(int, siginfo_t *, void *ucontext)
+		{
+			if (g_sampleState.load() != 1)
+			{
+				return;
+			}
+			// The thread may be between a failed call and reading errno.
+			const int savedErrno = errno;
+			signal_safe::Text text {g_sample, sizeof(g_sample)};
+			Describe(ucontext, text);
+			g_sampleState.store(2);
+			errno = savedErrno;
+		}
+	} // namespace
+
+	Thread ThisThread()
+	{
+		Thread thread;
+		thread.id = pthread_self();
+		// A real-time signal nobody handles: tier0 and the engine use the classic ones.
+		for (int sig = SIGRTMAX - 1; sig > SIGRTMIN + 2; sig--)
+		{
+			struct sigaction current;
+			if (sigaction(sig, nullptr, &current) != 0 || (current.sa_flags & SA_SIGINFO) || current.sa_handler != SIG_DFL)
+			{
+				continue;
+			}
+			if (signals::Install(sig, &OnSample, &g_previousSample))
+			{
+				thread.signal = sig;
+				break;
+			}
+		}
+		return thread;
+	}
+
+	bool Close(Thread &thread)
+	{
+		// An unanswered sample may still be pending: its default action would end the process once delivered.
+		struct sigaction ignore {};
+		ignore.sa_handler = SIG_IGN;
+		const bool restored = !thread.signal || signals::Restore(thread.signal, &OnSample, g_unanswered ? ignore : g_previousSample);
+		g_unanswered = false;
+		thread = {};
+		return restored;
+	}
+
+	void Sample(const Thread &thread, signal_safe::Text &out)
+	{
+		if (!thread.signal)
+		{
+			out.Add("  (no free signal to ask the thread with)\n");
+			return;
+		}
+		g_sampleState.store(1);
+		if (pthread_kill(thread.id, thread.signal) != 0)
+		{
+			g_sampleState.store(0);
+			out.Add("  (could not signal the thread)\n");
+			return;
+		}
+		for (int i = 0; i < 100 && g_sampleState.load() != 2; i++)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
+		const bool answered = g_sampleState.load() == 2;
+		g_sampleState.store(0);
+		g_unanswered |= !answered;
+		out.Add(answered ? g_sample : "  (the thread did not answer, it may block signals)\n");
+	}
 } // namespace stack_trace
 
 #else
@@ -442,7 +524,7 @@ namespace stack_trace
 							first = i + 1;
 						}
 					}
-					signals::Text name {g_name, sizeof(g_name)};
+					signal_safe::Text name {g_name, sizeof(g_name)};
 					name.AddWide(path.Buffer + first, count - first);
 					base = start;
 					return true;
@@ -522,7 +604,7 @@ namespace stack_trace
 				if (address >= code.start && address < code.start + code.size)
 				{
 					base = code.start;
-					signals::Text name {g_name, sizeof(g_name)};
+					signal_safe::Text name {g_name, sizeof(g_name)};
 					name.Add(code.name);
 					entry = Search(base, code.functions, code.count, address);
 					return true;
@@ -624,7 +706,7 @@ namespace stack_trace
 			return stack;
 		}
 
-		void Walk(CONTEXT &context, const Stack &stack, signals::Text &out)
+		void Walk(CONTEXT &context, const Stack &stack, signal_safe::Text &out)
 		{
 			bool scanned = false;
 			for (int n = 0; n < kMaxFrames; n++)
@@ -678,7 +760,7 @@ namespace stack_trace
 		}
 	}
 
-	void Describe(const void *context, signals::Text &out)
+	void Describe(const void *context, signal_safe::Text &out)
 	{
 		if (!Lock(out))
 		{
@@ -697,16 +779,17 @@ namespace stack_trace
 		return thread;
 	}
 
-	void Close(Thread &thread)
+	bool Close(Thread &thread)
 	{
 		if (thread.handle)
 		{
 			CloseHandle(thread.handle);
 		}
 		thread = {};
+		return true;
 	}
 
-	void Sample(const Thread &thread, signals::Text &out)
+	void Sample(const Thread &thread, signal_safe::Text &out)
 	{
 		if (!Lock(out))
 		{

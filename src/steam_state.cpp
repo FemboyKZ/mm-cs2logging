@@ -5,6 +5,7 @@
 #include <tier0/platform.h>
 
 #include <cstdio>
+#include <utility>
 
 namespace
 {
@@ -159,6 +160,7 @@ void SteamState::Start(std::function<void(const std::string &)> onSummary)
 	m_onSummary = std::move(onSummary);
 	// The plugin's instance outlives Unload.
 	m_loggedOffSince = 0.0;
+	m_wasLoggedOn = false;
 	m_lastResult = k_EResultOK;
 	m_lastRetrying = false;
 	m_secure = -1;
@@ -173,6 +175,7 @@ void SteamState::Start(std::function<void(const std::string &)> onSummary)
 	if (server && server->BLoggedOn())
 	{
 		m_secure = server->BSecure() ? 1 : 0;
+		m_wasLoggedOn = true;
 	}
 	else if (server)
 	{
@@ -202,13 +205,15 @@ void SteamState::OnConnected(SteamServersConnected_t *)
 	const std::string identity = server ? Identity(server) : "no game server interface";
 	if (m_loggedOffSince > 0.0)
 	{
-		MMU_LOG_INFO("Logged on to Steam again after %.0f s: %s.\n", Plat_FloatTime() - m_loggedOffSince, identity.c_str());
+		MMU_LOG_INFO("Logged on to Steam%s after %.0f s: %s.\n", m_wasLoggedOn ? " again" : "", Plat_FloatTime() - m_loggedOffSince,
+					 identity.c_str());
 	}
 	else
 	{
 		MMU_LOG_INFO("Logged on to Steam: %s.\n", identity.c_str());
 	}
 	m_loggedOffSince = 0.0;
+	m_wasLoggedOn = true;
 	m_lastResult = k_EResultOK;
 	Publish();
 }

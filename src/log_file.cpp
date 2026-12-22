@@ -1,5 +1,6 @@
 #include "log_file.h"
 
+#include "local_time.h"
 #include "utils/log.h"
 
 #include <algorithm>
@@ -27,22 +28,18 @@ namespace
 	// A file ends at this share of the size cap, so a day of spam is in parts the cap can delete.
 	constexpr uint64_t kFileParts = 8;
 
+	// Fails if the file exists, and child processes don't inherit it.
+#ifdef _WIN32
+	constexpr const char *kCreate = "wbxN";
+#else
+	constexpr const char *kCreate = "wbxe";
+#endif
+
 	int DayKey(const std::tm &tm)
 	{
 		return tm.tm_year * 400 + tm.tm_yday;
 	}
 } // namespace
-
-std::tm LocalTime(std::time_t t)
-{
-	std::tm tm {};
-#ifdef _WIN32
-	localtime_s(&tm, &t);
-#else
-	localtime_r(&t, &tm);
-#endif
-	return tm;
-}
 
 void LogFile::Configure(const fs::path &dir, int retentionDays, uint64_t maxBytes)
 {
@@ -92,7 +89,7 @@ void LogFile::Close()
 {
 	if (m_file)
 	{
-		m_raw.store(signals::kNoFile);
+		m_raw.store(signal_safe::kNoFile);
 		while (m_dupping.load() != 0)
 		{
 			std::this_thread::yield();
@@ -102,10 +99,10 @@ void LogFile::Close()
 	}
 }
 
-signals::RawFile LogFile::Dup() const
+signal_safe::RawFile LogFile::Dup() const
 {
 	m_dupping.fetch_add(1);
-	const signals::RawFile file = signals::DupRaw(m_raw.load());
+	const signal_safe::RawFile file = signal_safe::DupRaw(m_raw.load());
 	m_dupping.fetch_sub(1);
 	return file;
 }
@@ -138,7 +135,7 @@ void LogFile::Open()
 	for (int n = 0; n < 1000; n++)
 	{
 		m_path = m_dir / (stem + (n ? "_" + std::to_string(n) : std::string()) + ".log");
-		m_file = std::fopen(m_path.string().c_str(), "wbx");
+		m_file = std::fopen(m_path.string().c_str(), kCreate);
 		if (m_file || errno != EEXIST)
 		{
 			break;
@@ -168,7 +165,7 @@ void LogFile::Open()
 #ifdef __linux__
 	m_raw.store(fileno(m_file));
 #else
-	m_raw.store(reinterpret_cast<signals::RawFile>(_get_osfhandle(_fileno(m_file))));
+	m_raw.store(reinterpret_cast<signal_safe::RawFile>(_get_osfhandle(_fileno(m_file))));
 #endif
 }
 
@@ -197,13 +194,15 @@ void LogFile::Purge()
 {
 	const auto cutoff = fs::file_time_type::clock::now() - std::chrono::hours(24 * m_retentionDays);
 	std::vector<std::tuple<fs::file_time_type, fs::path, uintmax_t>> kept;
+	// Not string(): on Windows it throws for a name outside the code page.
+	const fs::path prefix = "console_";
 	std::error_code ec;
 	// increment(ec): operator++ throws.
 	for (fs::directory_iterator it(m_dir, ec), end; !ec && it != end; it.increment(ec))
 	{
 		const fs::directory_entry &entry = *it;
-		const std::string name = entry.path().filename().string();
-		if (name.rfind("console_", 0) != 0 || entry.path().extension() != ".log" || entry.path() == m_path)
+		const fs::path name = entry.path().filename();
+		if (name.native().rfind(prefix.native(), 0) != 0 || entry.path().extension() != ".log" || entry.path() == m_path)
 		{
 			continue;
 		}

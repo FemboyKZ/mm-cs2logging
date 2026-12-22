@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <iterator>
 #include <thread>
 
@@ -17,6 +18,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <sys/mman.h>
+#include <ucontext.h>
 #include <unistd.h>
 #else
 #define WIN32_LEAN_AND_MEAN
@@ -48,18 +50,18 @@ namespace
 		return log;
 	}
 
-	void Finish(signals::RawFile file, const signals::Text &text)
+	void Finish(signal_safe::RawFile file, const signal_safe::Text &text)
 	{
-		if (file != signals::kNoFile)
+		if (file != signal_safe::kNoFile)
 		{
-			signals::WriteRaw(file, text.data, text.length);
-			signals::CloseRaw(file);
+			signal_safe::WriteRaw(file, text.data, text.length);
+			signal_safe::CloseRaw(file);
 		}
 		// Past the stdout capture: the panel's console gets it too.
-		const signals::RawFile err = signals::StdErr();
-		if (err != signals::kNoFile)
+		const signal_safe::RawFile err = signal_safe::StdErr();
+		if (err != signal_safe::kNoFile)
 		{
-			signals::WriteRaw(err, text.data, text.length);
+			signal_safe::WriteRaw(err, text.data, text.length);
 		}
 		g_reporting.store(0);
 	}
@@ -112,6 +114,8 @@ namespace
 	// Replaced at a Stop by a handler that may chain to ours, which stays as it is for a later Start.
 	bool g_pinned[NSIG];
 	struct sigaction g_previous[NSIG];
+	// libcoreclr's base if its handler is the previous one, as with CounterStrikeSharp loaded first.
+	const void *g_dotnet[NSIG];
 	constexpr size_t kAltStack = 65536;
 	// A guard page, then the stack.
 	void *g_altStack = nullptr;
@@ -131,10 +135,19 @@ namespace
 		return nullptr;
 	}
 
+	void AddSender(const siginfo_t *info, signal_safe::Text &text)
+	{
+		text.Add(" from pid ");
+		text.Dec(info->si_pid);
+		text.Add(" \"");
+		signal_safe::ProcessName(info->si_pid, text);
+		text.Add("\"");
+	}
+
 	void Report(int sig, siginfo_t *info, void *ucontext)
 	{
 		const Watched *w = Find(sig);
-		const unsigned long tid = signals::CurrentThread();
+		const unsigned long tid = signal_safe::CurrentThread();
 		ConsoleLog *log = w ? Begin(tid) : nullptr;
 		if (!log)
 		{
@@ -142,14 +155,20 @@ namespace
 		}
 
 		// Before Describe: a fault there would end the process unflushed.
-		const signals::RawFile file = log->FlushForSignal();
+		const signal_safe::RawFile file = log->FlushForSignal();
 
-		signals::Text text {g_report, sizeof(g_report)};
+		signal_safe::Text text {g_report, sizeof(g_report)};
 		text.Add("---- ");
 		text.Add(w->name);
+		// si_code <= 0: sent by a process (kill, sigqueue, tgkill), with its pid where a fault has the address.
+		const bool sent = info->si_code <= 0;
 		if (w->crash)
 		{
-			if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE)
+			if (sent && info->si_pid > 0 && info->si_pid != getpid())
+			{
+				AddSender(info, text);
+			}
+			else if (!sent && (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE))
 			{
 				text.Add(" at address 0x");
 				text.Hex(reinterpret_cast<uintptr_t>(info->si_addr));
@@ -157,7 +176,7 @@ namespace
 			text.Add(" in thread ");
 			text.Dec(tid);
 			text.Add(" \"");
-			signals::ProcessName(static_cast<int>(tid), text);
+			signal_safe::ProcessName(static_cast<int>(tid), text);
 			text.Add(tid == static_cast<unsigned long>(getpid()) ? "\" (main thread) ----\n" : "\" ----\n");
 			// From another process, a message here is left from an earlier, caught abort.
 			const AbortMsg *abortMsg = g_abortMsg ? *g_abortMsg : nullptr;
@@ -174,14 +193,9 @@ namespace
 		}
 		else
 		{
-			// si_code <= 0: sent by a process (kill, sigqueue, tgkill).
-			if (info->si_code <= 0 && info->si_pid > 0)
+			if (sent && info->si_pid > 0)
 			{
-				text.Add(" from pid ");
-				text.Dec(info->si_pid);
-				text.Add(" \"");
-				signals::ProcessName(info->si_pid, text);
-				text.Add("\"");
+				AddSender(info, text);
 			}
 			text.Add(", the server is being stopped ----\n");
 		}
@@ -202,27 +216,9 @@ namespace
 		return false;
 	}
 
-	void OnSignal(int sig, siginfo_t *info, void *ucontext)
+	void RunPrevious(int sig, siginfo_t *info, void *ucontext)
 	{
 		const struct sigaction &previous = g_previous[sig];
-		const bool plain = !(previous.sa_flags & SA_SIGINFO);
-		// The kernel ignores a sent signal, but ends the process on a fault even when ignored.
-		const bool fault = info->si_code > 0 && Find(sig)->crash;
-		if (plain && previous.sa_handler == SIG_IGN && !fault)
-		{
-			return;
-		}
-		ReportKeepingErrno(sig, info, ucontext);
-
-		if (plain && (previous.sa_handler == SIG_DFL || previous.sa_handler == SIG_IGN))
-		{
-			// Blocked until this handler returns, then the default action ends the process.
-			struct sigaction defaultAction {};
-			defaultAction.sa_handler = SIG_DFL;
-			sigaction(sig, &defaultAction, nullptr);
-			raise(sig);
-			return;
-		}
 		// As the kernel would run it: sa_mask, SA_NODEFER, SA_RESETHAND.
 		sigset_t mask = previous.sa_mask;
 		sigset_t old;
@@ -247,14 +243,71 @@ namespace
 		pthread_sigmask(SIG_SETMASK, &old, nullptr);
 	}
 
-	const char *HandlerModule(const struct sigaction &action)
+	// .NET turns faults in its code, which is in no module, and in its own helpers into exceptions a plugin may catch.
+	bool MayBeDotnet(int sig, const siginfo_t *info, const greg_t *registers)
+	{
+		void *pc = reinterpret_cast<void *>(registers[REG_RIP]);
+		if (!g_dotnet[sig] || info->si_code <= 0 || (sig == SIGSEGV && pc == info->si_addr))
+		{
+			return false;
+		}
+		Dl_info module;
+		return !dladdr(pc, &module) || module.dli_fbase == g_dotnet[sig];
+	}
+
+	void OnSignal(int sig, siginfo_t *info, void *ucontext)
+	{
+		const struct sigaction &previous = g_previous[sig];
+		const bool plain = !(previous.sa_flags & SA_SIGINFO);
+		const greg_t *registers = static_cast<const ucontext_t *>(ucontext)->uc_mcontext.gregs;
+		if (MayBeDotnet(sig, info, registers))
+		{
+			const greg_t pc = registers[REG_RIP];
+			const greg_t sp = registers[REG_RSP];
+			RunPrevious(sig, info, ucontext);
+			// Handled if the thread goes on elsewhere, or never came back here.
+			if (registers[REG_RIP] == pc && registers[REG_RSP] == sp)
+			{
+				ReportKeepingErrno(sig, info, ucontext);
+			}
+			return;
+		}
+		// The kernel ignores a sent signal, but ends the process on a fault even when ignored.
+		const bool fault = info->si_code > 0 && Find(sig)->crash;
+		if (plain && previous.sa_handler == SIG_IGN && !fault)
+		{
+			return;
+		}
+		ReportKeepingErrno(sig, info, ucontext);
+
+		if (plain && (previous.sa_handler == SIG_DFL || previous.sa_handler == SIG_IGN))
+		{
+			// Blocked until this handler returns, then the default action ends the process.
+			struct sigaction defaultAction {};
+			defaultAction.sa_handler = SIG_DFL;
+			sigaction(sig, &defaultAction, nullptr);
+			raise(sig);
+			return;
+		}
+		RunPrevious(sig, info, ucontext);
+	}
+
+	bool IsDefault(const struct sigaction &action)
+	{
+		return !(action.sa_flags & SA_SIGINFO) && (action.sa_handler == SIG_DFL || action.sa_handler == SIG_IGN);
+	}
+
+	const char *HandlerModule(const struct sigaction &action, const void **base = nullptr)
 	{
 		void *handler = (action.sa_flags & SA_SIGINFO) ? reinterpret_cast<void *>(action.sa_sigaction) : reinterpret_cast<void *>(action.sa_handler);
 		Dl_info info;
-		if (handler == reinterpret_cast<void *>(SIG_DFL) || handler == reinterpret_cast<void *>(SIG_IGN) || !dladdr(handler, &info)
-			|| !info.dli_fname)
+		if (IsDefault(action) || !dladdr(handler, &info) || !info.dli_fname)
 		{
 			return nullptr;
+		}
+		if (base)
+		{
+			*base = info.dli_fbase;
 		}
 		const char *slash = std::strrchr(info.dli_fname, '/');
 		return slash ? slash + 1 : info.dli_fname;
@@ -353,11 +406,13 @@ namespace fatal_signals
 				}
 				continue;
 			}
-			// tier0 hands registered callbacks only the signals its dispatcher is installed for.
-			if (g_register && w.tier0)
+			// Registering puts tier0's dispatcher over any other handler and calls that with a lock held.
+			// .NET's never returns from a fault it handled, and the next fault would wait for the lock forever.
+			struct sigaction current;
+			if (g_register && w.tier0 && sigaction(w.sig, nullptr, &current) == 0 && (IsDefault(current) || InTier0(current)))
 			{
 				g_register(w.sig, &OnTier0Signal, false);
-				struct sigaction current;
+				// tier0 hands registered callbacks only the signals its dispatcher is installed for.
 				if (sigaction(w.sig, nullptr, &current) == 0 && InTier0(current))
 				{
 					g_viaTier0[w.sig] = true;
@@ -368,6 +423,9 @@ namespace fatal_signals
 			}
 
 			g_own[w.sig] = signals::Install(w.sig, &OnSignal, &g_previous[w.sig]);
+			const void *base = nullptr;
+			const char *module = HandlerModule(g_previous[w.sig], &base);
+			g_dotnet[w.sig] = module && std::strcmp(module, "libcoreclr.so") == 0 ? base : nullptr;
 		}
 		struct sigaction segv;
 		if (g_viaTier0[SIGSEGV] && sigaction(SIGSEGV, nullptr, &segv) == 0 && !(segv.sa_flags & SA_ONSTACK))
@@ -496,7 +554,7 @@ namespace
 		return nullptr;
 	}
 
-	void AddCode(DWORD code, signals::Text &text)
+	void AddCode(DWORD code, signal_safe::Text &text)
 	{
 		if (const char *name = Name(code))
 		{
@@ -528,9 +586,9 @@ namespace
 		g_lastRaised = t_raised;
 
 		// Before Describe: a fault there would end the process unflushed.
-		const signals::RawFile file = log->FlushForSignal();
+		const signal_safe::RawFile file = log->FlushForSignal();
 
-		signals::Text text {g_report, sizeof(g_report)};
+		signal_safe::Text text {g_report, sizeof(g_report)};
 		text.Add("---- ");
 		AddCode(code, text);
 		if ((code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_IN_PAGE_ERROR) && record.NumberParameters >= 2)
@@ -543,9 +601,9 @@ namespace
 		text.Add(" in thread ");
 		text.Dec(self);
 		char nameData[64];
-		signals::Text name {nameData, sizeof(nameData)};
+		signal_safe::Text name {nameData, sizeof(nameData)};
 		nameData[0] = '\0';
-		signals::ThreadName(self, name);
+		signal_safe::ThreadName(self, name);
 		if (name.length)
 		{
 			text.Add(" \"");
@@ -578,8 +636,8 @@ namespace
 		{
 			return FALSE;
 		}
-		const signals::RawFile file = log->FlushForSignal();
-		signals::Text text {g_report, sizeof(g_report)};
+		const signal_safe::RawFile file = log->FlushForSignal();
+		signal_safe::Text text {g_report, sizeof(g_report)};
 		switch (type)
 		{
 			case CTRL_C_EVENT:

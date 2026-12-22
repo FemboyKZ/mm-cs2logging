@@ -1,5 +1,6 @@
 #include "console_log.h"
 
+#include "local_time.h"
 #include "secrets.h"
 #include "signals.h"
 #include "stdout_capture.h"
@@ -22,6 +23,10 @@ namespace
 	constexpr size_t kSeenMax = 50000;
 	constexpr auto kPartial = std::chrono::seconds(2);
 	constexpr size_t kMaxPending = 32 << 20;
+	// Held lines searched for a twin: all of them would take minutes in a flood.
+	constexpr size_t kTwinReach = 256;
+	// An rcon reply that never ends must not silence the main thread.
+	constexpr auto kMaxSkip = std::chrono::seconds(10);
 	// tier0 cuts longer messages here, newline included.
 	constexpr size_t kTier0Cut = 2047;
 
@@ -41,15 +46,15 @@ namespace
 		return out;
 	}
 
-	std::string WarnLine(const std::string &text)
+	std::string OwnLine(const char *severity, const std::string &text)
 	{
-		return std::string("[") + mmu::log::Tag() + "] [WARN] " + text;
+		return std::string("[") + mmu::log::Tag() + "] [" + severity + "] " + text;
 	}
 
 	// File only: on the console it would repeat every batch while saving lags.
 	void AddNote(std::string &batch, std::chrono::system_clock::time_point time, const std::string &text)
 	{
-		batch += Timestamp(time) + WarnLine(text);
+		batch += Timestamp(time) + OwnLine("WARN", text);
 	}
 
 	const char *SeverityTag(LoggingSeverity_t severity)
@@ -147,7 +152,7 @@ void ConsoleLog::Stop()
 }
 
 // No allocation and no blocking lock: the crashed thread may hold any of them.
-signals::RawFile ConsoleLog::FlushForSignal()
+signal_safe::RawFile ConsoleLog::FlushForSignal()
 {
 	// Interrupted inside Log: the writer can't take the queue, and this thread must not touch it.
 	if (m_owner.load() == std::this_thread::get_id())
@@ -158,7 +163,7 @@ signals::RawFile ConsoleLog::FlushForSignal()
 	{
 		const unsigned wanted = m_flushWanted.fetch_add(1) + 1;
 		// At the process exit the writer may die during the wait.
-		for (int i = 0; i < 200 && static_cast<int>(m_flushDone.load() - wanted) < 0 && !signals::ThreadFinished(m_writer); i++)
+		for (int i = 0; i < 200 && static_cast<int>(m_flushDone.load() - wanted) < 0 && !signal_safe::ThreadFinished(m_writer); i++)
 		{
 			std::this_thread::sleep_for(std::chrono::milliseconds(5));
 		}
@@ -169,13 +174,13 @@ signals::RawFile ConsoleLog::FlushForSignal()
 	}
 
 	// The writer is this thread, stuck or gone.
-	const signals::RawFile file = m_file.Dup();
-	if (file == signals::kNoFile)
+	const signal_safe::RawFile file = m_file.Dup();
+	if (file == signal_safe::kNoFile)
 	{
 		return file;
 	}
 	// A writer killed holding the lock keeps it: once it is gone, the queue is read without it.
-	const bool gone = signals::ThreadFinished(m_writer);
+	const bool gone = signal_safe::ThreadFinished(m_writer);
 	bool locked = m_mutex.try_lock();
 	for (int i = 0; !locked && gone && i < 10; i++)
 	{
@@ -184,11 +189,16 @@ signals::RawFile ConsoleLog::FlushForSignal()
 	}
 	if (locked || gone)
 	{
-		signals::RawFile target = file;
+		signal_safe::RawFile target = file;
 		secrets::Redact(
-			m_pending.data(), m_pending.size(),
-			[](void *context, const char *data, size_t size) { signals::WriteRaw(*static_cast<signals::RawFile *>(context), data, size); }, &target);
+			m_pending.data(), m_pending.size(), [](void *context, const char *data, size_t size)
+			{ signal_safe::WriteRaw(*static_cast<signal_safe::RawFile *>(context), data, size); }, &target);
 		m_pending.clear();
+		if (!m_atLineStart)
+		{
+			signal_safe::WriteRaw(file, "\n", 1);
+			m_atLineStart = true;
+		}
 		if (locked)
 		{
 			m_mutex.unlock();
@@ -209,7 +219,8 @@ void ConsoleLog::Log(const LoggingContext_t *pContext, const tchar *pMessage)
 	// Outside the lock: localtime locks too.
 	const std::string stamp = Timestamp(std::chrono::system_clock::now());
 	const size_t length = std::strlen(pMessage);
-	const bool skipped = m_skippedThread.load() == std::this_thread::get_id() && std::strcmp(channel, mmu::log::Tag()) != 0;
+	const bool skipped =
+		m_skippedThread.load() == std::this_thread::get_id() && std::strcmp(channel, mmu::log::Tag()) != 0 && Clock::now() < m_skipUntil.load();
 
 	Locked locked(*this);
 	if (!skipped && m_pending.size() >= kMaxPending)
@@ -292,12 +303,29 @@ void ConsoleLog::Report(const std::string &text)
 		Locked locked(*this);
 		m_reports += note;
 	}
-	const std::string line = WarnLine(text);
-	const signals::RawFile err = signals::StdErr();
-	if (err != signals::kNoFile)
+	const std::string line = OwnLine("WARN", text);
+	const signal_safe::RawFile err = signal_safe::StdErr();
+	if (err != signal_safe::kNoFile)
 	{
-		signals::WriteRaw(err, line.data(), line.size());
+		signal_safe::WriteRaw(err, line.data(), line.size());
 	}
+}
+
+void ConsoleLog::LogToFile(const std::string &text)
+{
+	const std::string line = Timestamp(std::chrono::system_clock::now()) + OwnLine("INFO", text);
+	Locked locked(*this);
+	if (m_pending.size() >= kMaxPending)
+	{
+		m_droppedBytes += line.size();
+		return;
+	}
+	if (!m_atLineStart)
+	{
+		m_pending += '\n';
+		m_atLineStart = true;
+	}
+	m_pending += line;
 }
 
 void ConsoleLog::SetFileHeader(const std::string &line)
@@ -325,12 +353,16 @@ void ConsoleLog::WriterLoop()
 		bool flush;
 		unsigned flushWanted;
 		size_t dropped;
+		bool cut;
 		{
 			Locked locked(*this);
 			// Neither the hooks nor a signal handler can wake this thread, so it polls.
 			m_wake.wait_for(locked.lock, kDrainInterval, [this] { return m_stop || FlushAsked(); });
 			m_owner.store(std::this_thread::get_id());
 			batch.swap(m_pending);
+			// Stdout lines, notes and crash reports may come before the rest of an unfinished line.
+			cut = !m_atLineStart;
+			m_atLineStart = true;
 			dropped = m_droppedBytes;
 			m_droppedBytes = 0;
 			tier0Lines.swap(m_tier0Lines);
@@ -346,6 +378,10 @@ void ConsoleLog::WriterLoop()
 			flushWanted = m_flushWanted.load();
 		}
 
+		if (cut)
+		{
+			batch += '\n';
+		}
 		if (m_capturing)
 		{
 			CollectStdout(tier0Lines, stop || flush, batch);
@@ -380,6 +416,7 @@ void ConsoleLog::WriterLoop()
 
 void ConsoleLog::SkipThisThread(bool on)
 {
+	m_skipUntil = Clock::now() + kMaxSkip;
 	m_skippedThread = on ? std::this_thread::get_id() : std::thread::id();
 }
 
@@ -427,12 +464,13 @@ void ConsoleLog::CollectStdout(std::vector<std::string> &tier0Lines, bool final,
 		{
 			// Asserts go to both.
 			const char *tag = held.tag;
-			for (auto twin = m_held.begin() + 1; twin != m_held.end() && twin->time - held.time <= kHold; ++twin)
+			for (size_t i = 1; i < m_held.size() && i <= kTwinReach && m_held[i].time - held.time <= kHold; i++)
 			{
-				if (twin->tag && twin->tag != held.tag && twin->text == held.text)
+				Held &twin = m_held[i];
+				if (twin.tag && twin.tag != held.tag && twin.text == held.text)
 				{
 					tag = "stdout+stderr";
-					twin->tag = nullptr;
+					twin.tag = nullptr;
 					break;
 				}
 			}

@@ -15,6 +15,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 class ConsoleLog final : public ILoggingListener
@@ -24,9 +25,11 @@ public:
 	void Stop();
 	void SetFileHeader(const std::string &line);
 	// For a signal handler or the exit: saves what is queued, up to 1 s. Returns a dup to close, or kNoFile.
-	signals::RawFile FlushForSignal();
+	signal_safe::RawFile FlushForSignal();
 	// Bypasses tier0, whose logging lock a stuck thread may hold.
 	void Report(const std::string &text);
+	// Never on the console.
+	void LogToFile(const std::string &text);
 	// Except this plugin's own lines.
 	void SkipThisThread(bool on);
 
@@ -77,6 +80,7 @@ private:
 	bool m_atLineStart = true;
 	LoggingChannelID_t m_lineChannel = 0;
 	std::atomic<std::thread::id> m_skippedThread {};
+	std::atomic<Clock::time_point> m_skipUntil {};
 	bool m_stop = false;
 	// A changed header line, until the writer takes it.
 	std::string m_fileHeader;

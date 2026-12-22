@@ -21,7 +21,8 @@ Metamod:Source plugin that saves the CS2 server console to log files, for hosts 
 
 ### Installation
 
-1. Download the [latest release](https://github.com/FemboyKZ/mm-cs2logging/releases/latest) and extract it in your server's `game/csgo/` folder.
+1. Download the [latest release](https://github.com/FemboyKZ/mm-cs2logging/releases/latest) and extract it in your server's `game/csgo/` folder:
+   `-windows`, or on Linux the Steam Runtime the server runs in, `-steamrt3` or `-steamrt4`.
 2. Optionally change `cfg/cs2logging/core.cfg`.
 
 ### Log files
@@ -65,6 +66,7 @@ Frames are `module+offset` (on Windows, from the image base); `(stack scan)` fra
 - **stdout/stderr**: a hard kill (`SIGKILL`, the OOM killer, `taskkill /F`) loses the last half second.
 - **Crashes**: best effort. AcceleratorCS2 takes Linux crashes over (the console warns once);
   on Windows, `abort()`, `std::terminate` and stack buffer overruns skip every handler.
+  A C# exception nobody catches ends the server without a report.
 - **Commands**: the console, rcon, cfg files and plugins look the same, so every map load logs its cfg files' commands.
   `echo` and `exec` are left out, as the engine prints a line for each.
 - **Secrets**: a secret in any other form, such as a URL or a plugin's own message, is saved as printed.

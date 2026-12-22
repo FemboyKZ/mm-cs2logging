@@ -21,6 +21,7 @@ for sdk_target in MMSPlugin.sdk_targets:
         "src/command_log.cpp",
         "src/secrets.cpp",
         "src/signals.cpp",
+        "src/signal_safe.cpp",
         "mm-utils/utils/log.cpp",
     ]
 

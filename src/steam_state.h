@@ -26,6 +26,7 @@ private:
 	std::function<void(const std::string &)> m_onSummary;
 	bool m_registered = false;
 	double m_loggedOffSince = 0.0; // 0 while logged on
+	bool m_wasLoggedOn = false;
 	EResult m_lastResult = k_EResultOK;
 	bool m_lastRetrying = false;
 	int m_secure = -1; // -1 until Steam says

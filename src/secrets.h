@@ -10,6 +10,9 @@ namespace secrets
 	// For protected cvars the patterns miss.
 	void AddSecretName(const char *name);
 
+	// Hides whatever follows a secret name in a command line.
+	void RedactCommand(std::string &line);
+
 	// Hides secret values in console text: launch parameters, cvar printouts and the engine's logon token line.
 	void Redact(std::string &text);
 	// The same for a signal handler: passes the result to sink in pieces, allocating nothing.

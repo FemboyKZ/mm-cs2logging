@@ -7,15 +7,18 @@
 #include "steam_state.h"
 #include "utils/kv_parser.h"
 #include "utils/log.h"
+#include "utils/str.h"
 
 #include <engine2/ivengineserver2.h>
 
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <iterator>
 #include <string>
 #include <system_error>
+#include <utility>
 
 CS2LoggingPlugin g_ThisPlugin;
 PLUGIN_EXPOSE(CS2LoggingPlugin, g_ThisPlugin);
@@ -36,10 +39,10 @@ namespace
 		{
 			if (g_consoleLog)
 			{
-				const signals::RawFile file = g_consoleLog->FlushForSignal();
-				if (file != signals::kNoFile)
+				const signal_safe::RawFile file = g_consoleLog->FlushForSignal();
+				if (file != signal_safe::kNoFile)
 				{
-					signals::CloseRaw(file);
+					signal_safe::CloseRaw(file);
 				}
 			}
 		}
@@ -78,10 +81,12 @@ namespace
 		out = static_cast<int>(number);
 	}
 
-	void OnConfigKey(const std::string &section, const std::string &key, const std::string &value, void *userdata)
+	void OnConfigKey(const std::string &section, const std::string &writtenKey, const std::string &value, void *userdata)
 	{
+		// Valve's KeyValues ignores case.
+		const std::string key = str::ToLower(writtenKey);
 		auto *config = static_cast<Config *>(userdata);
-		if (section != "cs2logging")
+		if (str::ToLower(section) != "cs2logging")
 		{
 			MMU_LOG_WARN("core.cfg: \"%s\" is inside \"%s\", only keys directly in \"cs2logging\" are read.\n", key.c_str(), section.c_str());
 			return;
@@ -152,7 +157,7 @@ bool CS2LoggingPlugin::Load(PluginId id, ISmmAPI *ismm, char *error, size_t maxl
 	}
 	else if (!kv::LoadFile(configPath.string(), OnConfigKey, &config))
 	{
-		MMU_LOG_WARN("cfg/cs2logging/core.cfg could not be read to its end, the keys not read keep their defaults.\n");
+		MMU_LOG_WARN("cfg/cs2logging/core.cfg could not be read, using the defaults.\n");
 	}
 
 	g_consoleLog = new ConsoleLog;
@@ -183,7 +188,8 @@ bool CS2LoggingPlugin::Load(PluginId id, ISmmAPI *ismm, char *error, size_t maxl
 	{
 		onRedirect = [](bool on) { g_consoleLog->SkipThisThread(on); };
 	}
-	g_commandLog.Start(cvar, engine, config.logCommands, config.logCvars, std::move(onRedirect));
+	g_commandLog.Start(
+		cvar, engine, config.logCommands, config.logCvars, [](const std::string &line) { g_consoleLog->LogToFile(line); }, std::move(onRedirect));
 
 	std::string kept = config.retentionDays > 0 ? "files are kept " + std::to_string(config.retentionDays) + " days" : "";
 	if (config.maxSizeMb > 0)

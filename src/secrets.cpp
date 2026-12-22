@@ -128,6 +128,57 @@ namespace secrets
 				   || IsAdded(name, length);
 		}
 
+		// end if there is none. A quoted argument may hold a name and its value (alias x "sv_password y").
+		size_t AfterSecretName(const char *text, size_t at, size_t end)
+		{
+			auto isDelimiter = [](char c) { return IsSpace(c) || std::strchr("\"';,:=(){}", c); };
+			while (at < end)
+			{
+				while (at < end && isDelimiter(text[at]))
+				{
+					at++;
+				}
+				size_t start = at;
+				while (at < end && !isDelimiter(text[at]))
+				{
+					at++;
+				}
+				while (start < at && (text[start] == '-' || text[start] == '+'))
+				{
+					start++;
+				}
+				if (start < at && IsSecret(text + start, at - start))
+				{
+					while (at < end && (text[at] == '"' || text[at] == ';'))
+					{
+						at++;
+					}
+					while (at < end && IsSpace(text[at]))
+					{
+						at++;
+					}
+					return at;
+				}
+			}
+			return end;
+		}
+
+		// Of a word, or a quoted string.
+		size_t ValueEnd(const char *text, size_t size, size_t value)
+		{
+			size_t end = value;
+			if (end < size && text[end] == '"')
+			{
+				const size_t close = Find(text, size, value + 1, '"');
+				end = close < Find(text, size, value + 1, '\n') ? close + 1 : value + 1;
+			}
+			while (end < size && !IsSpace(text[end]))
+			{
+				end++;
+			}
+			return end;
+		}
+
 		// The value after a secret -name or +name: the next word, or a quoted string, unless it is the next parameter.
 		// Returns the value's end, nameEnd if there is none.
 		size_t ParameterValue(const char *text, size_t size, size_t nameEnd, size_t &value)
@@ -141,20 +192,7 @@ namespace secrets
 			{
 				return nameEnd;
 			}
-			size_t end = value + 1;
-			if (text[value] == '"')
-			{
-				const size_t close = Find(text, size, value + 1, '"');
-				if (close < Find(text, size, value + 1, '\n'))
-				{
-					end = close + 1;
-				}
-			}
-			while (end < size && !IsSpace(text[end]))
-			{
-				end++;
-			}
-			return end;
+			return ValueEnd(text, size, value);
 		}
 
 		// tier0's severity tag, "(warning)", and the engine history's "<n>(<time>):".
@@ -211,52 +249,27 @@ namespace secrets
 					}
 					lead = false;
 				}
+				const size_t nameStart = text[start] == '"' ? start + 1 : start;
+				const size_t nameEnd = pos > nameStart && text[pos - 1] == '"' ? pos - 1 : pos;
+				// -name=value, else nameEnd.
+				const size_t equals = Find(text, nameEnd, nameStart, '=');
 				const size_t markerLength = sizeof(kLogonToken) - 1;
 				const size_t rconLength = sizeof(kRcon) - 1;
 				if (size - start >= rconLength && std::memcmp(text + start, kRcon, rconLength) == 0)
 				{
 					const size_t lineEnd = Find(text, size, start, '\n');
 					const size_t close = Find(text, size, start + rconLength, '"');
-					size_t at = close + 2 <= lineEnd && text[close + 1] == ':' ? close + 2 : lineEnd;
-					// As the command log: whatever follows a secret name is left out.
-					while (at < lineEnd)
+					if (close + 2 <= lineEnd && text[close + 1] == ':')
 					{
-						while (at < lineEnd && IsSpace(text[at]))
+						size_t end = lineEnd;
+						while (end > close + 2 && text[end - 1] == '\r')
 						{
-							at++;
+							end--;
 						}
-						const size_t wordStart = at;
-						while (at < lineEnd && !IsSpace(text[at]))
+						const size_t value = AfterSecretName(text, close + 2, end);
+						if (value < end)
 						{
-							at++;
-						}
-						size_t nameStart = wordStart;
-						size_t nameEnd = at;
-						while (nameStart < nameEnd && text[nameStart] == '"')
-						{
-							nameStart++;
-						}
-						while (nameEnd > nameStart && (text[nameEnd - 1] == '"' || text[nameEnd - 1] == ';'))
-						{
-							nameEnd--;
-						}
-						if (nameEnd > nameStart && IsSecret(text + nameStart, nameEnd - nameStart))
-						{
-							size_t value = at;
-							while (value < lineEnd && (text[value] == ' ' || text[value] == '\t'))
-							{
-								value++;
-							}
-							size_t end = lineEnd;
-							while (end > value && text[end - 1] == '\r')
-							{
-								end--;
-							}
-							if (end > value)
-							{
-								hide(value, end);
-							}
-							break;
+							hide(value, end);
 						}
 					}
 					pos = lineEnd;
@@ -272,18 +285,19 @@ namespace secrets
 						pos = close;
 					}
 				}
-				else if (pos - start >= 2 && (text[start] == '-' || text[start] == '+') && IsSecret(text + start + 1, pos - start - 1))
+				else if (nameEnd - nameStart >= 2 && (text[nameStart] == '-' || text[nameStart] == '+')
+						 && IsSecret(text + nameStart + 1, equals - nameStart - 1))
 				{
-					size_t value;
-					const size_t end = ParameterValue(text, size, pos, value);
-					if (end != pos)
+					size_t value = equals + 1;
+					const size_t end = equals < nameEnd ? ValueEnd(text, size, value) : ParameterValue(text, size, pos, value);
+					if (end > value)
 					{
 						hide(value, end);
 						pos = end;
 					}
 				}
 				// tier0 prints a cvar asked for by name as "name = value ( def. ... )", protected or not.
-				else if (pos > start && size - pos >= 3 && std::memcmp(text + pos, " = ", 3) == 0 && IsSecret(text + start, pos - start))
+				else if (pos > start && size - pos >= 3 && std::memcmp(text + pos, " = ", 3) == 0 && IsSecret(text + nameStart, nameEnd - nameStart))
 				{
 					const size_t value = pos + 3;
 					const size_t newline = Find(text, size, value, '\n');
@@ -352,6 +366,15 @@ namespace secrets
 		}
 		std::memcpy(g_added + size, name, length + 1);
 		g_addedSize.store(size + length + 1, std::memory_order_release);
+	}
+
+	void RedactCommand(std::string &line)
+	{
+		const size_t value = AfterSecretName(line.data(), 0, line.size());
+		if (value < line.size())
+		{
+			line.replace(value, std::string::npos, kHidden);
+		}
 	}
 
 	void Redact(std::string &text)

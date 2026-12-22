@@ -1,16 +1,13 @@
 #ifndef _INCLUDE_CS2LOGGING_LOG_FILE_H_
 #define _INCLUDE_CS2LOGGING_LOG_FILE_H_
 
-#include "signals.h"
+#include "signal_safe.h"
 
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
-#include <ctime>
 #include <filesystem>
 #include <string>
-
-std::tm LocalTime(std::time_t t);
 
 // One thread writes; Dup() may be called from any thread.
 class LogFile
@@ -20,7 +17,7 @@ public:
 	void Write(const std::string &text, const std::string &header);
 	void Close();
 	// Signal-safe. The caller closes it.
-	signals::RawFile Dup() const;
+	signal_safe::RawFile Dup() const;
 
 private:
 	bool DueToEnd() const;
@@ -37,7 +34,7 @@ private:
 	int m_day = -1;
 	bool m_failing = false;
 	size_t m_lostBytes = 0;
-	std::atomic<signals::RawFile> m_raw {signals::kNoFile};
+	std::atomic<signal_safe::RawFile> m_raw {signal_safe::kNoFile};
 	// Close waits for these, or a dup could hit a reused descriptor.
 	mutable std::atomic<int> m_dupping {0};
 };
